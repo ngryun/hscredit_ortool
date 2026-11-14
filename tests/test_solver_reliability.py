@@ -21,6 +21,7 @@ def solve(**overrides):
     {"default_cap": 0}, {"default_maxcap": 27},
     {"extra_total_limit": -1}, {"num_workers": -1},
     {"time_limit_s": float("nan")}, {"time_limit_s": -1},
+    {"balance_time_s": float("nan")}, {"balance_time_s": -1}, {"balance_time_s": None},
     {"subjects_all": ["A", "A"]}, {"subjects_all": ["B"]},
 ])
 def test_invalid_settings_fail_before_solving(settings, monkeypatch):
@@ -121,3 +122,107 @@ def test_invalid_csv_values_are_not_truncated_or_ignored(tmp_path, loader, row):
     pd.DataFrame([row]).to_csv(path, index=False)
     with pytest.raises(ValueError):
         loader(str(path))
+
+
+def test_report_states_proven_unassigned_lower_bound():
+    _, assignments, report = solve(rooms_per_slot=0)
+    assert "Proven lower bound on unassigned: 1" in report
+    assert assignments.attrs["solve_info"] == {
+        "status": "OPTIMAL", "unassigned": 1, "unassigned_lower_bound": 1, "class_size_spread": 0,
+    }
+
+
+def test_lower_bound_never_exceeds_found_solution():
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["A", "B"]) for i in range(40)]
+    _, assignments, report = solve(students=students, subjects_all=["A", "B"], slots_g=2, rooms_per_slot=1)
+    info = assignments.attrs["solve_info"]
+    assert 0 <= info["unassigned_lower_bound"] <= info["unassigned"]
+    assert info["unassigned"] == (assignments.status == "unassigned").sum()
+
+
+def test_cli_reports_input_errors_without_traceback(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    book = tmp_path / "input.xlsx"
+    pd.DataFrame({"학번": [10001, 10001], "이름": ["가", "나"], "A": [1, 1]}).to_excel(book, index=False)
+    process = subprocess.run([
+        sys.executable, str(Path(__file__).resolve().parents[1] / "optimize_student_sections.py"),
+        "--input", str(book), "--output-dir", str(tmp_path / "out"), "--time-limit", "5", "--workers", "1",
+    ], capture_output=True, text=True, timeout=20, env={**__import__("os").environ, "PYTHONUTF8": "1"})
+    assert process.returncode == 2
+    assert process.stderr.strip().startswith("[ERROR]")
+    assert "중복" in process.stderr
+    assert "Traceback" not in process.stderr
+    assert not (tmp_path / "out").exists()
+
+
+def class_sizes(assignments):
+    assigned = assignments[assignments.status == "assigned"]
+    return assigned.groupby(["subject", "section_label"]).size()
+
+
+def two_subject_setup(tmp_path, count=40):
+    fixed = tmp_path / "fixed.csv"
+    pd.DataFrame([{"subject": s, "total_sections": 2} for s in "AB"]).to_csv(fixed, index=False)
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["A", "B"]) for i in range(count)]
+    return dict(students=students, subjects_all=["A", "B"], slots_g=2, rooms_per_slot=2,
+                fixed_sections_csv=str(fixed))
+
+
+def test_balancing_evens_class_sizes_without_changing_main_result(tmp_path):
+    setup = two_subject_setup(tmp_path)
+    sections, assignments, report = solve(**setup)
+    sizes = class_sizes(assignments)
+    # 40 students in two classes per subject: only 20/20 is balanced (28/12 is equally "optimal" before).
+    assert sizes.tolist() == [20, 20, 20, 20]
+    assert set(assignments.status) == {"assigned"}
+    assert sections.num_sections.sum() == 4
+    assert "Class size balance (sum over subjects of largest - smallest class): 0" in report
+    assert assignments.attrs["solve_info"]["class_size_spread"] == 0
+
+
+def test_balancing_can_be_disabled(tmp_path, monkeypatch):
+    original_solve = solver.cp_model.CpSolver.Solve
+    calls = 0
+    def counting_solve(self, *args):
+        nonlocal calls
+        calls += 1
+        return original_solve(self, *args)
+    monkeypatch.setattr(solver.cp_model.CpSolver, "Solve", counting_solve)
+    _, assignments, _ = solve(**two_subject_setup(tmp_path, count=3), balance_time_s=0)
+    assert calls == 1
+    assert set(assignments.status) == {"assigned"}
+
+
+def test_failed_balancing_keeps_main_solution(tmp_path, monkeypatch):
+    original_solve = solver.cp_model.CpSolver.Solve
+    calls = 0
+    def controlled_solve(self, *args):
+        nonlocal calls
+        calls += 1
+        return original_solve(self, *args) if calls == 1 else solver.cp_model.UNKNOWN
+    monkeypatch.setattr(solver.cp_model.CpSolver, "Solve", controlled_solve)
+    # Three students in two classes can never be perfectly even, so balancing always runs.
+    sections, assignments, report = solve(**two_subject_setup(tmp_path, count=3))
+    assert calls == 2
+    assert set(assignments.status) == {"assigned"}
+    assert sections.num_sections.sum() == 4
+    assert "OPTIMAL SOLUTION" in report
+    spread = assignments.attrs["solve_info"]["class_size_spread"]
+    assert f"largest - smallest class): {spread} (before balancing: {spread})" in report
+
+
+def test_balancing_never_trades_away_assignments(tmp_path):
+    # One room per slot: only two of the four fixed classes can open, so some choices stay unassigned.
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["A", "B"]) for i in range(50)]
+    base = dict(students=students, subjects_all=["A", "B"], slots_g=2, rooms_per_slot=2, default_cap=10, default_maxcap=12)
+    _, plain, _ = solve(**base, balance_time_s=0)
+    _, balanced, _ = solve(**base)
+    assert (balanced.status == "unassigned").sum() == (plain.status == "unassigned").sum()
+    assert class_sizes(balanced).max() <= 12
+    sizes = class_sizes(balanced)
+    for subject in "AB":
+        if subject in sizes.index.get_level_values(0):
+            assert sizes[subject].max() - sizes[subject].min() <= 1

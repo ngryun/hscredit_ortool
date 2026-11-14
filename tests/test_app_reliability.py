@@ -142,3 +142,107 @@ def test_archived_report_available_after_job_expiry(client):
     assert response.text == "anonymous statistics"
     assert report.exists()
     assert client.get("/download/*/report.txt").status_code == 404
+
+
+def wait_for_job(client, job, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status = client.get(f"/jobs/{job}").json()
+        if status["status"] in ("DONE", "ERROR"):
+            return status
+        time.sleep(0.02)
+    return status
+
+
+def test_export_and_summary_survive_assignment_download(client, monkeypatch):
+    monkeypatch.setattr(web, "SOLVER_TIME_LIMIT", 5)
+    monkeypatch.setattr(web, "SOLVER_WORKERS", 1)
+    job = client.post("/run", files={"xlsx": ("input.xlsx", workbook())}).json()["job"]
+    status = wait_for_job(client, job)
+    assert status["status"] == "DONE", status
+    assert status["summary"]["optimal"] is True
+    assert status["summary"]["unassigned_lower_bound"] == 0
+    assert client.get(status["assignments"]).status_code == 200
+    # The file is deleted right after the first download, as the README promises.
+    assert client.get(status["assignments"]).status_code == 404
+    export = client.post(f"/jobs/{job}/export", json={})
+    assert export.status_code == 200
+    assert pd.ExcelFile(io.BytesIO(export.content)).sheet_names
+    assert not list((web.JOBS[job]["dir"] / "out").glob("export_*.xlsx"))
+
+
+def test_solver_failure_shows_message_not_traceback(client, monkeypatch):
+    monkeypatch.setattr(web, "SOLVER_TIME_LIMIT", 5)
+    monkeypatch.setattr(web, "SOLVER_WORKERS", 1)
+    # Two fixed sections cannot fit into one slot with one room: the solver reports INFEASIBLE.
+    job = client.post("/run", files={"xlsx": ("input.xlsx", workbook())}, data={
+        "slots": "1", "rooms": "1", "extra": "0", "section_totals_json": json.dumps({"A": 2}),
+    }).json()["job"]
+    status = wait_for_job(client, job)
+    assert status["status"] == "ERROR", status
+    assert status["error"].startswith("최적화 실패")
+    assert "Traceback" not in status["error"]
+
+
+@pytest.mark.parametrize("stderr,expected", [
+    ("Traceback (most recent call last):\n  File x\n[ERROR] 학번이 없습니다.\n", "학번이 없습니다."),
+    ("Traceback (most recent call last):\n  File x\nKeyError: 'cap'\n", "최적화 중 예기치 않은 오류가 발생했습니다.\nKeyError: 'cap'"),
+    ("", "최적화 프로세스가 오류와 함께 종료되었습니다."),
+])
+def test_solver_error_summary(stderr, expected):
+    assert web.summarize_solver_error(stderr) == expected
+
+
+@pytest.mark.parametrize("path", ["/run", "/inspect"])
+def test_oversized_upload_is_rejected_before_parsing(client, monkeypatch, tmp_path, path):
+    monkeypatch.setattr(web, "MAX_UPLOAD_BYTES", 1024)
+    response = client.post(path, files={"xlsx": ("input.xlsx", b"x" * 4096)})
+    assert response.status_code == 413
+    assert "MB" in response.json()["error"]
+    assert not web.JOBS
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_full_queue_rejects_new_jobs(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(web, "MAX_QUEUED_JOBS", 1)
+    web.JOBS["busy"] = {"status": "RUNNING", "dir": tmp_path / "busy", "error": None}
+    response = client.post("/run", files={"xlsx": ("input.xlsx", workbook())})
+    assert response.status_code == 503
+    assert response.json()["error"]
+    assert list(web.JOBS) == ["busy"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_download_only_serves_known_result_files(client, tmp_path):
+    out = tmp_path / "job" / "out"
+    out.mkdir(parents=True)
+    (out / "export_private.xlsx").write_bytes(b"student information")
+    (out / "constraints.csv").write_text("subject\n", encoding="utf-8")
+    web.JOBS["job"] = {"dir": tmp_path / "job", "status": "DONE", "error": None}
+    assert client.get("/download/job/export_private.xlsx").status_code == 404
+    assert client.get("/download/job/constraints.csv").status_code == 200
+
+
+def test_leftover_job_folders_expire_after_restart(tmp_path, monkeypatch):
+    import os
+    import uuid
+
+    expired = tmp_path / str(uuid.uuid4())
+    recent = tmp_path / str(uuid.uuid4())
+    for folder in (expired, recent, tmp_path / "reports", tmp_path / "notes"):
+        folder.mkdir()
+        (folder / "input.xlsx").write_bytes(b"student information")
+    two_hours_ago = time.time() - 7200
+    os.utime(expired, (two_hours_ago, two_hours_ago))
+    monkeypatch.setattr(web, "BASE", tmp_path)
+    monkeypatch.setattr(web, "JOBS", {})
+    monkeypatch.setattr(web, "BACKGROUND_TASKS", set())
+    with TestClient(web.app) as client:
+        deadline = time.monotonic() + 5
+        while expired.exists() and time.monotonic() < deadline:
+            client.portal.call(asyncio.sleep, 0.01)
+        assert not expired.exists()
+        # Folders younger than the one-hour limit may belong to another running instance.
+        assert recent.exists()
+        assert (tmp_path / "reports" / "input.xlsx").exists()
+        assert (tmp_path / "notes" / "input.xlsx").exists()

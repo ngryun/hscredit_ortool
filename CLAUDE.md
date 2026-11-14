@@ -55,7 +55,13 @@ python optimize_student_sections.py \
   --output-dir out \
   --slots 4 \
   --rooms-per-slot 7 \
-  --subject-constraints-csv constraints.csv
+  --constraints-csv constraints.csv
+
+# With fixed total sections per subject
+python optimize_student_sections.py \
+  --input data.xlsx \
+  --output-dir out \
+  --fixed-sections-csv fixed_sections.csv
 ```
 
 ### Running the Web GUI
@@ -95,6 +101,8 @@ Minimize: W1 * Σ(uMiss) + W2 * Σ(over) + W3 * Σ(extra)
 ```
 Where W1 >> W2 >= W3 to prioritize minimizing unassigned students, then overflow, then extra rooms.
 
+**Class-size balancing (second solve, unified mode only)**: the objective above cannot tell 28/28/1 from 19/19/19, so after the main solve the model is re-solved with the main result locked in (`Σ uMiss <= found`, `W2*Σover + W3*Σextra <= found`, per-subject total sections `== found`) and the objective replaced by `Σ_t (largest class − smallest class)`. Class sizes are modelled per `(t,s)` with one boolean per possible value `k` of `n[t,s]`: when `n[t,s] == k`, `enrolled <= k*largest_t` and `enrolled >= k*smallest_t`. It gets `balance_time_s` extra seconds (CLI `--balance-time`, default 30, 0 disables), stops after 6 seconds without improvement, and falls back to the main solution if it finds nothing better.
+
 **Hard Constraints**:
 - Each student can take at most one subject per time slot
 - For each chosen subject: `Σ_s a[u,t,s] + uMiss[u,t] = 1` (must be assigned or marked as unassigned)
@@ -114,18 +122,22 @@ Where W1 >> W2 >= W3 to prioritize minimizing unassigned students, then overflow
 **Architecture Pattern**: FastAPI async web server with background task processing and automatic file cleanup.
 
 **Key Features**:
-- Concurrent execution limiting via `asyncio.Semaphore` (default: 2 concurrent optimizations)
+- Concurrent execution limiting via `asyncio.Semaphore` (default: 1 concurrent optimization; more wait as PENDING, and `/run` returns 503 once `MAX_QUEUED_JOBS` are queued)
 - UUID-based work directories for isolation (`data/{uuid}/`)
-- Automatic file cleanup: downloaded files deleted immediately, work directories deleted after 1 hour
-- Report archival: anonymized reports saved to `data/reports/` permanently
+- Automatic file cleanup: downloaded files deleted immediately, work directories deleted after 1 hour. Folders left behind by a server that exited early are deleted on the next startup, once they are an hour old (`schedule_orphan_cleanup`)
+- The assignments table is also cached in memory (`JOBS[job]["assignments"]`) so the `배정결과.xlsx` export still works after `assignments.csv` was downloaded and deleted
+- Uploads over `MAX_UPLOAD_MB` are rejected with 413 before the body is parsed
+- Report archival: anonymized reports saved to `data/reports/` (not persistent on Cloud Run, where the filesystem is in-memory)
 
 **Important Routes**:
-- `POST /upload`: Upload Excel file and get preview of subjects/enrollments
-- `POST /optimize`: Run optimization with provided configuration (slots, rooms, constraints)
-- `GET /status/{job_id}`: Poll optimization progress and retrieve results
-- `GET /download/{job_id}/{filename}`: Download result files (triggers immediate deletion)
+- `POST /inspect`: Upload Excel file and get preview of subjects/enrollments
+- `POST /run`: Queue an optimization with the provided configuration (slots, rooms, constraints)
+- `GET /jobs/{job_id}`: Poll optimization progress and retrieve results
+- `GET /jobs/{job_id}/unassigned/{subject}`: Unassigned students for one subject
+- `POST /jobs/{job_id}/export`: Build `배정결과.xlsx` in the row order shown in the UI
+- `GET /download/{job_id}/{filename}`: Download result files (triggers immediate deletion; only names in `DOWNLOADABLE`)
 
-**Progress Updates**: Optimization progress is tracked by polling subprocess output and parsing status JSON from the solver.
+**Solver ↔ server protocol**: the solver runs as a subprocess. The server reads `[PROGRESS] {json}` lines (one per improved solution) and one final `[SUMMARY] {json}` line (status, unassigned, proven lower bound on unassigned) from its stdout. On input/setting errors the solver prints `[ERROR] message` to stderr and exits with code 2; the server shows only that message to the user.
 
 ### Input Format
 
@@ -159,11 +171,11 @@ subject,max_sections_per_slot,max_total_sections
 영어,3,
 ```
 
-`fixed_sections.csv` - Pre-assigned section counts:
+`fixed_sections.csv` - Fixed total number of sections per subject (across all slots):
 ```csv
-subject,slot,num_sections
-물리학,0,2
-화학,1,3
+subject,total_sections
+물리학,2
+화학,3
 ```
 
 ### Output Files
@@ -187,7 +199,7 @@ The `data/` directory is gitignored and contains potentially sensitive student i
 - Default solver timeout: 60 seconds (configurable via `--time-limit`)
 - Parallel workers: 8 (configurable via `--workers`)
 - For large problem instances (>500 students, >30 subjects), consider increasing time limit
-- The solver uses hint variables to guide search toward better solutions
+- The default (unified) mode solves once with a weighted objective; hints are only used by the legacy `--use-lexicographic` mode to carry the phase-1 solution into phase 2
 
 ### Testing
 
@@ -208,11 +220,14 @@ def _load_solver():
 - `MAX_CONCURRENT_JOBS` (default 1): concurrent optimizations; excess jobs stay PENDING
 - `SOLVER_WORKERS` (default: auto-detected CPU count): CP-SAT worker threads
 - `SOLVER_TIME_LIMIT` (default 240): solver time limit in seconds
+- `SOLVER_BALANCE_TIME` (default 30): extra seconds for class-size balancing after the main solve (0 disables)
+- `MAX_QUEUED_JOBS` (default 20): cap on running + pending jobs
+- `MAX_UPLOAD_MB` (default 20): upload size limit
 
 **Local installable version**: `python run_local.py` starts uvicorn on 127.0.0.1 and opens a browser. PyInstaller builds (`hscredit.spec`, GitHub Actions `build-windows.yml`) produce a Windows onedir exe; the frozen exe re-executes itself with `--solver` to run the optimizer subprocess.
 
 **Adjusting objective weights** (optimize_student_sections.py):
-Look for weight constants `W1`, `W2`, `W3` in `build_and_solve()` function.
+Look for weight constants `W_UNASSIGNED`, `W_OVER`, `W_EXTRA` in `build_and_solve()` function.
 
 **Adding new constraints**:
 1. Add constraint parameters to `build_and_solve()` function signature

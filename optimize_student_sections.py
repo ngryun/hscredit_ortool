@@ -56,7 +56,7 @@ warnings.filterwarnings(
 
 # OR-Tools
 from ortools.sat.python import cp_model
-import sys, json, time
+import sys, json, time, threading
 
 # Slot labels used in outputs (sections_plan.csv / assignments.csv).
 # Keep uppercase as the default for readability; input parsing is case-insensitive.
@@ -159,19 +159,24 @@ def build_and_solve(students: List[Dict],
                     subject_constraints_csv: Optional[str] = None,
                     phase1_time_ratio: float = 0.9,
                     fixed_sections_csv: Optional[str] = None,
-                    use_lexicographic: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
+                    use_lexicographic: bool = False,
+                    balance_time_s: float = 30.0) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
     """
     Build and solve the student-section assignment optimization problem.
     
     Args:
         use_lexicographic: If True, use two-phase lexicographic optimization (legacy).
                           If False (default), use unified weighted objective (recommended).
+        balance_time_s: Extra seconds (on top of time_limit_s) the unified mode may spend
+                        evening out class sizes without changing the main result. 0 disables it.
     """
     slots_g, rooms_per_slot, extra_rooms_per_slot, default_cap, default_maxcap, extra_total_limit = validate_solver_settings(
         slots_g, rooms_per_slot, extra_rooms_per_slot, default_cap, default_maxcap, extra_total_limit
     )
     validate_time_limit(time_limit_s)
     num_workers = integer_setting(num_workers, "솔버 워커 수")
+    if balance_time_s is None or not math.isfinite(balance_time_s) or balance_time_s < 0:
+        raise ValueError("분반 균형 조정 시간은 0 이상의 유한한 숫자여야 합니다. (0: 사용 안 함)")
     if len(set(subjects_all)) != len(subjects_all):
         raise ValueError("과목명이 중복되었습니다. 과목명을 구분해 주세요.")
     subject_set = set(subjects_all)
@@ -339,6 +344,7 @@ def build_and_solve(students: List[Dict],
 
     # Variables
     section_upper_bounds = {}
+    slot_upper_bounds = {}  # (t,s) -> upper bound of n[t,s]
     for u in U_idx:
         for t in T_idx:
             if chosen_map[u][t]:
@@ -390,6 +396,7 @@ def build_and_solve(students: List[Dict],
                 slot_upper = min(slot_upper, int(mps))
             slot_upper = min(slot_upper, rooms_per_slot + extra_rooms_per_slot)
             slot_upper = max(0, slot_upper)
+            slot_upper_bounds[(t,s)] = slot_upper
             n[(t,s)] = model.NewIntVar(0, slot_upper, f"n_t{t}_s{s}")
             # Tighter over bound: cannot exceed total demand for this subject
             max_over = min((maxcap_t-cap_t)*slot_upper, demand_t)
@@ -500,7 +507,9 @@ def build_and_solve(students: List[Dict],
     phase1_status = None
     phase1_status_name = "SKIPPED"
     phase1_time_used = 0.0
-    
+    unassigned_lower_bound = None  # 증명된 미배정 하한 (unified 모드에서만 계산)
+    balance_info = None            # 분반 균형 조정 결과 (unified 모드에서만 수행)
+
     # Weights for objectives
     W_UNASSIGNED = 10**9  # Unassigned has absolute priority
     W_OVER = 10**3        # Overflow penalty
@@ -747,9 +756,135 @@ def build_and_solve(students: List[Dict],
         # Extract best_unassigned from solution
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             best_unassigned = sum(int(solver.Value(v)) for v in uMiss.values()) if uMiss else 0
+            # 목적함수 하한에서 "미배정이 이 값 밑으로는 내려갈 수 없다"는 증명된 하한을 뽑는다.
+            # 목적함수 = W_UNASSIGNED*미배정 + (초과·추가교실 항), 뒤 항의 최댓값이 W_UNASSIGNED보다
+            # 작을 때만 floor(하한 / W_UNASSIGNED)가 미배정의 유효한 하한이 된다.
+            max_secondary = (W_OVER * sum(maxcap_of(t) * section_upper_bounds[i] for i, t in enumerate(subjects_sorted))
+                             + W_EXTRA * S * extra_rooms_per_slot)
+            if max_secondary < W_UNASSIGNED:
+                bound = math.floor(solver.BestObjectiveBound() + 1e-6)
+                unassigned_lower_bound = max(min_theoretical_unassigned, bound // W_UNASSIGNED)
+                unassigned_lower_bound = min(unassigned_lower_bound, best_unassigned)
             phase1_status_name = "UNIFIED_" + solver.StatusName(status)
             print(f"[INFO] Optimization completed: status={solver.StatusName(status)}, "
                   f"unassigned={best_unassigned}, time={solver.WallTime():.2f}s")
+
+            # ------------------------------------------------------------------
+            # 분반 인원 균형 조정 (2단계)
+            # ------------------------------------------------------------------
+            # 위 풀이는 미배정·정원 초과·추가 교실만 보므로, 같은 과목의 반이 28/28/1명이든
+            # 19/19/19명이든 동점이다. 여기서는 위 결과(미배정 수, 초과·추가교실 비용, 과목별
+            # 반 수)를 그대로 고정한 채, 과목마다 (가장 큰 반 − 가장 작은 반)의 합만 줄인다.
+            # 따라서 1단계 결과가 나빠지는 일은 없고, 실패하면 1단계 해를 그대로 쓴다.
+            def class_size_range(t, n_of, enrolled_of):
+                """과목 t의 (가장 큰 반 인원, 가장 작은 반 인원). 한 시간대 안에서는 균등 분배된다."""
+                sizes = [(enrolled_of[(t, s)], n_of[(t, s)]) for s in S_idx if n_of[(t, s)] > 0]
+                if not sizes:
+                    return 0, 0
+                return max(-(-e // k) for e, k in sizes), min(e // k for e, k in sizes)
+
+            n_val = {key: int(solver.Value(var)) for key, var in n.items()}
+            enrolled_val = {
+                (t, s): sum(int(solver.Value(a[(u, t, s)])) for u in U_idx if chosen_map[u][t])
+                for t in T_idx for s in S_idx
+            }
+            total_sections_val = {t: sum(n_val[(t, s)] for s in S_idx) for t in T_idx}
+            balance_subjects = [t for t in T_idx if total_sections_val[t] >= 2]
+            spread_before = sum(
+                hi - lo for hi, lo in (class_size_range(t, n_val, enrolled_val) for t in balance_subjects)
+            )
+            if balance_time_s > 0 and spread_before > 0:
+                secondary_val = (W_OVER * sum(int(solver.Value(v)) for v in over.values())
+                                 + W_EXTRA * sum(int(solver.Value(v)) for v in extra.values()))
+                hints = [(var, int(solver.Value(var)))
+                         for var in [*a.values(), *uMiss.values(), *n.values(), *over.values(), *extra.values()]]
+                if uMiss:
+                    model.Add(sum(uMiss.values()) <= best_unassigned)
+                model.Add(sum(W_OVER * v for v in over.values())
+                          + sum(W_EXTRA * v for v in extra.values()) <= secondary_val)
+                for t in T_idx:
+                    # 반 수는 1단계 결과 그대로: 균형을 맞추려고 반을 더 열거나 닫지 않는다.
+                    model.Add(sum(n[(t, s)] for s in S_idx) == total_sections_val[t])
+                spread_terms = []
+                for t in balance_subjects:
+                    maxcap_t = maxcap_of(subjects_sorted[t])
+                    largest = model.NewIntVar(0, maxcap_t, f"largest_t{t}")
+                    smallest = model.NewIntVar(0, maxcap_t, f"smallest_t{t}")
+                    model.Add(largest >= smallest)
+                    for s in S_idx:
+                        enrolled = sum(a[(u, t, s)] for u in U_idx if chosen_map[u][t])
+                        for k in range(1, slot_upper_bounds[(t, s)] + 1):
+                            is_k = model.NewBoolVar(f"n_t{t}_s{s}_is{k}")
+                            model.Add(n[(t, s)] == k).OnlyEnforceIf(is_k)
+                            model.Add(n[(t, s)] != k).OnlyEnforceIf(is_k.Not())
+                            # n[t,s] == k 이면: ceil(enrolled/k) <= largest, floor(enrolled/k) >= smallest
+                            model.Add(enrolled <= k * largest).OnlyEnforceIf(is_k)
+                            model.Add(enrolled >= k * smallest).OnlyEnforceIf(is_k)
+                            hints.append((is_k, int(n_val[(t, s)] == k)))
+                    hi, lo = class_size_range(t, n_val, enrolled_val)
+                    hints += [(largest, hi), (smallest, lo)]
+                    spread_terms.append(largest - smallest)
+                model.ClearObjective()
+                model.Minimize(sum(spread_terms))
+                for var, value in hints:
+                    model.AddHint(var, value)
+
+                balance_solver = cp_model.CpSolver()
+                balance_solver.parameters.max_time_in_seconds = float(balance_time_s)
+                if num_workers and num_workers > 0:
+                    balance_solver.parameters.num_search_workers = int(num_workers)
+                balance_solver.parameters.log_to_stdout = False
+                balance_solver.parameters.log_search_progress = False
+
+                class BalanceProgress(cp_model.CpSolverSolutionCallback):
+                    """진행 상황을 알리고, 일정 시간 개선이 없으면 탐색을 끝낸다."""
+                    def __init__(self, solutions_so_far: int, stall_s: float):
+                        super().__init__()
+                        self._solutions = solutions_so_far
+                        self._stall_s = stall_s
+                        self._timer = None
+                    def arm(self):
+                        self.cancel()
+                        self._timer = threading.Timer(self._stall_s, self.StopSearch)
+                        self._timer.daemon = True
+                        self._timer.start()
+                    def cancel(self):
+                        if self._timer is not None:
+                            self._timer.cancel()
+                    def OnSolutionCallback(self):
+                        self._solutions += 1
+                        self.arm()
+                        try:
+                            payload = {
+                                "stage": "balance",
+                                "solutions": self._solutions,
+                                "wall_time": round(self.WallTime(), 2),
+                                "unassigned": best_unassigned,
+                                "spread": int(round(self.ObjectiveValue())),
+                            }
+                            print("[PROGRESS] " + json.dumps(payload, ensure_ascii=False), flush=True)
+                        except Exception as e:
+                            print(f"[WARN] Callback error: {e}", flush=True)
+
+                balance_cb = BalanceProgress(callback._solutions, stall_s=min(6.0, float(balance_time_s)))
+                print(f"[INFO] Balancing class sizes (spread={spread_before}, time_budget={balance_time_s}s)")
+                balance_started = time.time()
+                balance_cb.arm()
+                try:
+                    balance_status = balance_solver.Solve(model, balance_cb)
+                finally:
+                    balance_cb.cancel()
+                spread_after = spread_before
+                if balance_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    found = int(round(balance_solver.ObjectiveValue()))
+                    if found < spread_before:
+                        spread_after = found
+                        solver = balance_solver  # 이후 결과 추출은 균형 조정된 해에서
+                print(f"[INFO] Balancing finished: spread {spread_before} -> {spread_after}, "
+                      f"status={balance_solver.StatusName(balance_status)}, time={time.time() - balance_started:.2f}s")
+                balance_info = {"before": spread_before, "after": spread_after}
+            else:
+                balance_info = {"before": spread_before, "after": spread_before}
     
     # Common: extract status string
     status_str = solver.StatusName(status)
@@ -890,7 +1025,7 @@ def build_and_solve(students: List[Dict],
     # Optimality status with clear messaging
     if status == cp_model.OPTIMAL:
         rep_lines.append("✓ OPTIMAL SOLUTION (최적해 보장)")
-        rep_lines.append("  → 더 나은 해는 존재하지 않습니다.")
+        rep_lines.append("  → 현재 설정(교실 수·정원·반 수 범위) 안에서 더 나은 해는 존재하지 않습니다.")
     elif status == cp_model.FEASIBLE:
         rep_lines.append("⚠ FEASIBLE SOLUTION (시간 내 최선해)")
         rep_lines.append("  → 시간 제한으로 인해 최적성이 보장되지 않습니다.")
@@ -908,6 +1043,18 @@ def build_and_solve(students: List[Dict],
     if sum_unassigned_expr is not None:
         rep_lines.append(f"Optimization method: {phase1_status_name} | min_unassigned={best_unassigned if best_unassigned is not None else 'NA'}")
         rep_lines.append(f"Theoretical minimum unassigned (slot limits): {min_theoretical_unassigned}")
+        if unassigned_lower_bound is not None:
+            rep_lines.append(f"Proven lower bound on unassigned: {unassigned_lower_bound}")
+            if status == cp_model.FEASIBLE:
+                if total_unassigned <= unassigned_lower_bound:
+                    rep_lines.append("  → 미배정 수는 더 줄일 수 없습니다. (남은 개선 여지는 정원 초과·추가 교실뿐입니다.)")
+                else:
+                    rep_lines.append(f"  → 시간을 늘리면 미배정이 최대 {total_unassigned - unassigned_lower_bound}건 더 줄어들 수 있습니다.")
+        if balance_info is not None:
+            rep_lines.append(
+                f"Class size balance (sum over subjects of largest - smallest class): {balance_info['after']}"
+                f" (before balancing: {balance_info['before']})"
+            )
     rep_lines.append("")
     # Slot usage
     rep_lines.append("Slot usage:")
@@ -974,6 +1121,14 @@ def build_and_solve(students: List[Dict],
         pass
     report_text = "\n".join(rep_lines)
 
+    # 호출부(CLI → 웹 서버)가 결과 요약을 쓸 수 있도록 반환 형태를 바꾸지 않고 attrs에 싣는다.
+    assignments_df.attrs["solve_info"] = {
+        "status": "OPTIMAL" if status == cp_model.OPTIMAL else "FEASIBLE",
+        "unassigned": total_unassigned,
+        "unassigned_lower_bound": unassigned_lower_bound,
+        "class_size_spread": balance_info["after"] if balance_info else None,
+    }
+
     return sections_plan_df, assignments_df, report_text
 
 
@@ -1004,6 +1159,15 @@ def generate_filled_template(input_xlsx: str, assignments_csv: str, output_xlsx:
 
 
 def main():
+    """CLI 진입점. 입력·설정 문제는 traceback 대신 `[ERROR] 메시지` 한 줄로 알린다."""
+    try:
+        _run_cli()
+    except (ValueError, RuntimeError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
+        sys.exit(2)
+
+
+def _run_cli():
     ap = argparse.ArgumentParser(description="Student sectioning optimizer (CP-SAT).")
     ap.add_argument("--input", required=True, help="Input Excel (.xlsx): A=학번, B=이름, C..=subjects (1/0)")
     ap.add_argument("--output-dir", required=True, help="Output directory for CSVs/reports")
@@ -1023,6 +1187,9 @@ def main():
                     help="Optional global limit on total extra rooms across all slots (e.g., with extra-per-slot=1 and extra-total=2, at most two slots get +1)")
     ap.add_argument("--fixed-sections-csv", default=None,
                     help="Optional CSV mapping subjects to fixed total sections (columns: subject,total_sections)")
+    ap.add_argument("--balance-time", type=float, default=30.0,
+                    help="Extra seconds (after the main solve) for evening out class sizes without changing "
+                         "unassigned/overflow/extra-room results; stops early when nothing improves. 0 disables (default: 30)")
     ap.add_argument("--use-lexicographic", action="store_true",
                     help="Use legacy two-phase lexicographic optimization instead of unified objective (default: unified)")
     args = ap.parse_args()
@@ -1043,7 +1210,8 @@ def main():
         subject_constraints_csv=args.constraints_csv,
         phase1_time_ratio=args.phase1_ratio,
         fixed_sections_csv=args.fixed_sections_csv,
-        use_lexicographic=args.use_lexicographic
+        use_lexicographic=args.use_lexicographic,
+        balance_time_s=args.balance_time,
     )
 
     out = Path(args.output_dir)
@@ -1056,6 +1224,7 @@ def main():
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(report_text)
 
+    print("[SUMMARY] " + json.dumps(assignments_df.attrs.get("solve_info", {}), ensure_ascii=False), flush=True)
     print("Wrote:")
     print(" -", sections_path)
     print(" -", assignments_path)

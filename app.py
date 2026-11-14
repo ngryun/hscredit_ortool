@@ -5,6 +5,8 @@ import json
 import os
 import sys
 import shutil
+import time
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, UploadFile, Form, Request, BackgroundTasks
@@ -25,7 +27,35 @@ warnings.filterwarnings(
     module=r"openpyxl\.styles\.stylesheet"
 )
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(_app):
+    # 이전 실행이 남긴 작업 폴더(학생 파일)를 원래 만료 시각에 맞춰 삭제한다.
+    schedule_orphan_cleanup()
+    yield
+
+
+class UploadSizeLimit:
+    """Content-Length가 한도를 넘는 POST를 본문을 읽기 전에 거절한다."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["method"] == "POST":
+            raw = dict(scope["headers"]).get(b"content-length", b"0")
+            try:
+                length = int(raw)
+            except ValueError:
+                length = 0
+            if length > MAX_UPLOAD_BYTES:
+                response = JSONResponse(status_code=413, content={"error": upload_too_large_message()})
+                await response(scope, receive, send)
+                return
+        await self.inner(scope, receive, send)
+
+
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(UploadSizeLimit)
 
 # Path anchoring: PyInstaller 실행(frozen)이면 exe 옆에 데이터 저장, 번들 리소스는 _MEIPASS에서 읽음.
 # 일반 실행이면 파일 위치 기준 (CWD가 달라도 동작).
@@ -195,14 +225,17 @@ def build_pivot(assignments_csv: Path):
         return None
 
 
-def build_export_xlsx(assignments_csv: Path, output_xlsx: Path, subject_order: list[str] | None = None) -> None:
+def build_export_xlsx(assignments_csv: Path | pd.DataFrame, output_xlsx: Path, subject_order: list[str] | None = None) -> None:
+    """assignments_csv: assignments.csv 경로, 또는 이미 읽어 둔 같은 내용의 DataFrame."""
     import openpyxl
     from openpyxl.styles import Alignment, Font
 
-    if not assignments_csv.exists():
-        raise FileNotFoundError(str(assignments_csv))
-
-    df = read_assignments_csv(assignments_csv)
+    if isinstance(assignments_csv, pd.DataFrame):
+        df = assignments_csv.copy()
+    else:
+        if not assignments_csv.exists():
+            raise FileNotFoundError(str(assignments_csv))
+        df = read_assignments_csv(assignments_csv)
     if df.empty:
         raise ValueError("assignments.csv is empty")
 
@@ -1464,6 +1497,17 @@ def index():
 
         // Add event delegation for constraint buttons
         document.addEventListener('click', (e) => {{
+          const onceLink = e.target.closest('a[data-once]');
+          if (onceLink) {{
+            // 서버는 이 파일을 한 번 내려준 뒤 바로 삭제하므로, 다시 누를 수 없게 표시한다.
+            setTimeout(() => {{
+              onceLink.removeAttribute('href');
+              onceLink.classList.add('opacity-50', 'pointer-events-none');
+              onceLink.title = '이미 내려받아 서버에서 삭제된 파일입니다.';
+              if (!onceLink.textContent.includes('✓')) onceLink.textContent += ' ✓';
+            }}, 0);
+            return;
+          }}
           if (e.target.closest('.export-btn')) {{
             const btn = e.target.closest('.export-btn');
             const jobId = btn.getAttribute('data-job') || (latestPivotJobId || currentJobId);
@@ -1576,7 +1620,8 @@ def index():
                     const secs = ((Date.now() - runStartMs) / 1000).toFixed(1);
                     const sols = (lastProgress && lastProgress.solutions !== undefined) ? Number(lastProgress.solutions||0).toLocaleString() : '0';
                     const ua = (lastProgress && lastProgress.unassigned !== undefined) ? ', 미배정 ' + Number(lastProgress.unassigned||0).toLocaleString() : '';
-                    statusNote.textContent = `계산 중 · ${{secs}}s · 솔루션 ${{sols}}${{ua}}`;
+                    const phase = (lastProgress && lastProgress.stage === 'balance') ? '분반 인원 균형 조정 중' : '계산 중';
+                    statusNote.textContent = `${{phase}} · ${{secs}}s · 솔루션 ${{sols}}${{ua}}`;
                   }}, 200);
                 }} else if (js.progress) {{
                   // refresh cached numbers even if timer already running
@@ -1586,7 +1631,8 @@ def index():
                 const secsNow = ((runStartMs ? (Date.now() - runStartMs) : 0) / 1000).toFixed(1);
                 const solsNow = (lastProgress && lastProgress.solutions !== undefined) ? Number(lastProgress.solutions||0).toLocaleString() : '0';
                 const uaNow = (lastProgress && lastProgress.unassigned !== undefined) ? ', 미배정 ' + Number(lastProgress.unassigned||0).toLocaleString() : '';
-                statusNote.textContent = `계산 중 · ${{secsNow}}s · 솔루션 ${{solsNow}}${{uaNow}}`;
+                const phaseNow = (lastProgress && lastProgress.stage === 'balance') ? '분반 인원 균형 조정 중' : '계산 중';
+                statusNote.textContent = `${{phaseNow}} · ${{secsNow}}s · 솔루션 ${{solsNow}}${{uaNow}}`;
               }} else if (js.status === 'DONE') {{
                 setStatus('DONE');
                 if (mascot) mascot.classList.remove('hidden');
@@ -1595,18 +1641,28 @@ def index():
                 if (tickTimer) {{ clearInterval(tickTimer); tickTimer = null; }}
                 runStartMs = null; lastProgress = null;
                 if (js.summary && js.summary.total_unassigned !== undefined) {{
-                  const ua = Number(js.summary.total_unassigned||0).toLocaleString();
-                  statusNote.textContent = `미배정 ${{ua}}명으로 최종 완료했습니다.`;
+                  const uaNum = Number(js.summary.total_unassigned||0);
+                  const ua = uaNum.toLocaleString();
+                  const lb = js.summary.unassigned_lower_bound;
+                  let proof = '';
+                  if (js.summary.optimal === true) {{
+                    proof = ' 현재 설정에서 더 나은 배정은 없음이 확인되었습니다.';
+                  }} else if (lb !== undefined && lb !== null) {{
+                    proof = (Number(lb) >= uaNum)
+                      ? ' 미배정은 더 줄일 수 없음이 확인되었습니다.'
+                      : ` 시간 안에 찾은 최선의 결과이며, 미배정은 ${{Number(lb).toLocaleString()}}명 밑으로는 내려갈 수 없습니다.`;
+                  }}
+                  statusNote.textContent = `미배정 ${{ua}}명으로 최종 완료했습니다.${{proof}}`;
                 }} else {{
                   statusNote.textContent = '완료되었습니다. 아래 파일을 다운로드하세요.';
                 }}
                 clearInterval(pollTimer);
                 downloads.classList.remove('hidden');
                 downloads.innerHTML = `
-                  <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.sections}}\" download>sections_plan.csv</a>
-                  <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.assignments}}\" download>assignments.csv</a>
+                  <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.sections}}\" download data-once>sections_plan.csv</a>
+                  <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.assignments}}\" download data-once>assignments.csv</a>
                   <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.report}}\" download>report.txt</a>
-                  <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.filled_template}}\" download>원본 양식 결과.xlsx</a>
+                  <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.filled_template}}\" download data-once>원본 양식 결과.xlsx</a>
                   <button type=\"button\" class=\"export-btn inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" data-job=\"${{data.job}}\">배정결과.xlsx ⭐</button>
                   ${{js.constraints ? `<a class=\\\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\\\" href=\\\"${{js.constraints}}\\\" download>constraints.csv</a>` : ''}}
                 `;
@@ -1688,9 +1744,60 @@ def _default_workers() -> int:
 
 SOLVER_WORKERS = _default_workers()
 SOLVER_TIME_LIMIT = int(float(os.environ.get("SOLVER_TIME_LIMIT", "240")))
+# 본 풀이 뒤에 분반 인원을 고르게 맞추는 데 쓰는 추가 시간(초). 개선이 멈추면 일찍 끝난다. 0이면 생략.
+SOLVER_BALANCE_TIME = float(os.environ.get("SOLVER_BALANCE_TIME", "30"))
 # 동시 실행 1건: CP-SAT 하나가 코어를 전부 쓰는 게 품질에 유리. 초과분은 PENDING으로 대기.
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))
 RUN_SEM = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+# 공개 서비스 보호: 업로드 크기와 대기열 길이 상한 (Cloud Run은 디스크도 메모리를 쓴다)
+MAX_UPLOAD_BYTES = int(float(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024)
+MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "20"))
+JOB_TTL_SECONDS = 3600
+DOWNLOADABLE = {
+    "sections_plan.csv", "assignments.csv", "report.txt",
+    "filled_template.xlsx", "constraints.csv", "fixed_sections.csv",
+}
+
+
+def upload_too_large_message() -> str:
+    return f"파일이 너무 큽니다. {MAX_UPLOAD_BYTES // (1024 * 1024)}MB 이하의 엑셀 파일을 올려 주세요."
+
+
+def summarize_solver_error(stderr_text: str) -> str:
+    """솔버 stderr에서 사용자에게 보여줄 한 줄을 고른다 (traceback 전체는 서버 로그에만 남긴다)."""
+    lines = [line.strip() for line in stderr_text.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.startswith("[ERROR]"):
+            return line[len("[ERROR]"):].strip()
+    if lines:
+        return f"최적화 중 예기치 않은 오류가 발생했습니다.\n{lines[-1]}"
+    return "최적화 프로세스가 오류와 함께 종료되었습니다."
+
+
+async def _delete_orphan_later(job_dir: Path, delay_seconds: float):
+    await asyncio.sleep(delay_seconds)
+    if job_dir.name not in JOBS:
+        await asyncio.to_thread(delete_job_directory, job_dir)
+
+
+def schedule_orphan_cleanup():
+    """서버가 만료 전에 종료되어 남은 작업 폴더를, 생성 1시간 후 시점에 맞춰 삭제한다.
+
+    즉시 지우지 않는 이유: 같은 data 폴더를 쓰는 다른 실행 인스턴스가 아직 사용 중일 수 있다.
+    """
+    if not BASE.exists():
+        return
+    now = time.time()
+    for path in BASE.iterdir():
+        if not path.is_dir() or path.name in JOBS:
+            continue
+        try:
+            uuid.UUID(path.name)
+        except ValueError:
+            continue  # reports/ 등 작업 폴더가 아닌 것은 건드리지 않는다
+        remaining = max(0.0, path.stat().st_mtime + JOB_TTL_SECONDS - now)
+        start_background_task(_delete_orphan_later(path, remaining))
+
 
 def delete_file_safe(file_path: Path):
     """파일 안전 삭제"""
@@ -1763,6 +1870,7 @@ async def _run_optimizer_impl(job_id: str, xlsx_path: Path, out_dir: Path,
         "--cap", str(cap),
         "--maxcap", str(maxcap),
         "--time-limit", str(SOLVER_TIME_LIMIT),
+        "--balance-time", str(SOLVER_BALANCE_TIME),
         "--workers", str(SOLVER_WORKERS),
     ]
     if group:
@@ -1795,13 +1903,12 @@ async def _run_optimizer_impl(job_id: str, xlsx_path: Path, out_dir: Path,
                 if not line:
                     break
                 txt = line.decode(errors="ignore").strip()
-                if txt.startswith("[PROGRESS]"):
-                    import json as _json
-                    try:
-                        js = _json.loads(txt[len("[PROGRESS]"):].strip())
-                        JOBS[job_id]["progress"] = js
-                    except Exception:
-                        pass
+                for tag, key in (("[PROGRESS]", "progress"), ("[SUMMARY]", "solver_summary")):
+                    if txt.startswith(tag):
+                        try:
+                            JOBS[job_id][key] = json.loads(txt[len(tag):].strip())
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -1843,6 +1950,13 @@ async def _run_optimizer_impl(job_id: str, xlsx_path: Path, out_dir: Path,
                     "students_with_unassigned": students_with_unassigned,
                     "total_assigned": total_assigned,
                 }
+                solver_summary = JOBS[job_id].pop("solver_summary", None)
+                if isinstance(solver_summary, dict):
+                    JOBS[job_id]["summary"]["optimal"] = solver_summary.get("status") == "OPTIMAL"
+                    JOBS[job_id]["summary"]["unassigned_lower_bound"] = solver_summary.get("unassigned_lower_bound")
+                # assignments.csv는 내려받는 즉시 삭제되므로, 그 뒤에도 '배정결과.xlsx' 내보내기가
+                # 되도록 내용을 메모리에 둔다 (작업 만료 시 JOBS와 함께 삭제됨).
+                JOBS[job_id]["assignments"] = df_asg
                 # Cache unassigned student list by subject for quick UI lookup (even after file deletion)
                 try:
                     ua_map = build_unassigned_lookup(df_asg)
@@ -1865,8 +1979,10 @@ async def _run_optimizer_impl(job_id: str, xlsx_path: Path, out_dir: Path,
             print(f"[BACKUP] Error backing up report: {e}")
     else:
         JOBS[job_id]["status"] = "ERROR"
-        err = JOBS[job_id].get("_stderr", b"")
-        JOBS[job_id]["error"] = (err or b"").decode(errors="ignore")
+        err = (JOBS[job_id].get("_stderr", b"") or b"").decode(errors="ignore")
+        if err.strip():
+            print(f"[SOLVER-STDERR] job={job_id}\n{err[-4000:]}")
+        JOBS[job_id]["error"] = summarize_solver_error(err)
 
 def parse_subject_settings(raw, label, *, fixed=False):
     """Reject invalid settings before creating files or queuing an optimizer."""
@@ -1924,12 +2040,18 @@ async def run(request: Request):
             content = await xlsx.read()
             if not content:
                 raise ValueError("업로드한 엑셀 파일이 비어 있습니다.")
+            if len(content) > MAX_UPLOAD_BYTES:
+                raise ValueError(upload_too_large_message())
             group_values = [str(g).strip() for g in form_data.getlist("group") if str(g).strip()]
             group = ",".join(group_values) if group_values else None
             # Validate the same workbook the child solver will read before queuing.
             await asyncio.to_thread(read_student_workbook, io.BytesIO(content), target_group=group)
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
+
+    waiting = sum(1 for job in JOBS.values() if job.get("status") in ("PENDING", "RUNNING"))
+    if waiting >= MAX_QUEUED_JOBS:
+        return JSONResponse(status_code=503, content={"error": "지금은 대기 중인 작업이 많습니다. 잠시 후 다시 실행해 주세요."})
 
     job_id = str(uuid.uuid4())
     job_dir = BASE / job_id
@@ -2045,13 +2167,17 @@ def job_export(job_id: str, background_tasks: BackgroundTasks, payload: dict = B
         subject_order = None
 
     out_dir = info["dir"] / "out"
-    assignments_path = out_dir / "assignments.csv"
-    if not assignments_path.exists():
-        return JSONResponse(status_code=404, content={"error": "assignments.csv not found (이미 다운로드되어 삭제되었을 수 있습니다)."})
+    # assignments.csv를 이미 내려받아 파일이 삭제됐어도 메모리에 둔 내용으로 만든다.
+    source = info.get("assignments")
+    if source is None:
+        source = out_dir / "assignments.csv"
+        if not source.exists():
+            return JSONResponse(status_code=404, content={"error": "배정 결과를 찾을 수 없습니다. 다시 실행해 주세요."})
 
-    export_path = out_dir / "export.xlsx"
+    export_path = out_dir / f"export_{uuid.uuid4().hex}.xlsx"
     try:
-        build_export_xlsx(assignments_path, export_path, subject_order=subject_order)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        build_export_xlsx(source, export_path, subject_order=subject_order)
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": f"export build failed: {e}"})
 
@@ -2065,6 +2191,8 @@ def job_export(job_id: str, background_tasks: BackgroundTasks, payload: dict = B
 
 @app.get("/download/{job_id}/{name}")
 def download(job_id: str, name: str, background_tasks: BackgroundTasks):
+    if name not in DOWNLOADABLE:
+        return JSONResponse(status_code=404, content={"error": "file not found"})
     info = JOBS.get(job_id)
     if not info:
         # Anonymized reports remain available after personal data expires.
@@ -2117,6 +2245,8 @@ async def inspect(xlsx: UploadFile):
     """Return the exact subject keys and counts that the optimizer will use."""
     try:
         content = await xlsx.read()
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise ValueError(upload_too_large_message())
         parsed = await asyncio.to_thread(read_student_workbook, io.BytesIO(content))
         return parsed.preview()
     except ValueError as exc:
