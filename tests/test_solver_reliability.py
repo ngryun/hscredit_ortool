@@ -226,3 +226,49 @@ def test_balancing_never_trades_away_assignments(tmp_path):
     for subject in "AB":
         if subject in sizes.index.get_level_values(0):
             assert sizes[subject].max() - sizes[subject].min() <= 1
+
+
+def test_seatable_bound_matches_exhaustive_search():
+    import itertools
+    import random
+
+    rng = random.Random(1)
+    for _ in range(200):
+        count = rng.randint(1, 4)
+        demands = [rng.randint(0, 12) for _ in range(count)]
+        maxcaps = [rng.randint(1, 5) for _ in range(count)]
+        limits = [rng.randint(0, 3) for _ in range(count)]
+        rooms = rng.randint(0, 6)
+        best = max(
+            sum(min(demands[i], maxcaps[i] * plan[i]) for i in range(count))
+            for plan in itertools.product(*[range(limit + 1) for limit in limits]) if sum(plan) <= rooms
+        )
+        assert solver.max_students_seatable(demands, maxcaps, limits, rooms) == best
+
+
+def test_room_shortage_is_reported_as_a_proven_lower_bound():
+    # 70 students, one room in one slot, at most 30 per class: 40 can never be placed.
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["A"]) for i in range(70)]
+    _, assignments, report = solve(students=students, rooms_per_slot=1)
+    assert (assignments.status == "unassigned").sum() == 40
+    assert "Proven lower bound on unassigned: 40" in report
+    assert "최소 40건은 배정할 수 없습니다 (최대 정원으로 채워도 필요한 반 3개, 열 수 있는 교실 1개)" in report
+    assert "OPTIMAL SOLUTION" in report
+    assert assignments.attrs["solve_info"]["unassigned_lower_bound"] == 40
+
+
+def test_section_limits_count_toward_the_lower_bound(tmp_path):
+    fixed = tmp_path / "fixed.csv"
+    pd.DataFrame([{"subject": "A", "total_sections": 1}]).to_csv(fixed, index=False)
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["A"]) for i in range(50)]
+    _, assignments, report = solve(students=students, rooms_per_slot=5, fixed_sections_csv=str(fixed))
+    assert (assignments.status == "unassigned").sum() == 20
+    assert "Proven lower bound on unassigned: 20" in report
+    assert "지정한 반 수·과목별 제한으로는 모든 신청을 수용할 수 없음" in report
+
+
+def test_lower_bound_is_reported_in_legacy_mode_too():
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["A"]) for i in range(70)]
+    _, assignments, report = solve(students=students, rooms_per_slot=1, use_lexicographic=True)
+    assert (assignments.status == "unassigned").sum() == 40
+    assert "Proven lower bound on unassigned: 40" in report

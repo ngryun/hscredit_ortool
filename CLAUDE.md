@@ -103,6 +103,8 @@ Where W1 >> W2 >= W3 to prioritize minimizing unassigned students, then overflow
 
 **Class-size balancing (second solve, unified mode only)**: the objective above cannot tell 28/28/1 from 19/19/19, so after the main solve the model is re-solved with the main result locked in (`Σ uMiss <= found`, `W2*Σover + W3*Σextra <= found`, per-subject total sections `== found`) and the objective replaced by `Σ_t (largest class − smallest class)`. Class sizes are modelled per `(t,s)` with one boolean per possible value `k` of `n[t,s]`: when `n[t,s] == k`, `enrolled <= k*largest_t` and `enrolled >= k*smallest_t`. It gets `balance_time_s` extra seconds (CLI `--balance-time`, default 30, 0 disables), stops after 6 seconds without improvement, and falls back to the main solution if it finds nothing better.
 
+**Room-count lower bound**: before solving, `max_students_seatable()` computes how many student-subject pairs can be seated at all given the room slots (`S*rooms + extras`), per-subject section limits and `maxcap` (greedy over the diminishing gain of each extra section; conflicts ignored). `total_choices − that` is added as `Σ uMiss >= bound`. CP-SAT's LP relaxation cannot see this (it opens fractional sections), so without it the reported lower bound stays at 0 on room-starved instances. The report explains the bound in Korean so the user knows more solver time cannot help.
+
 **Hard Constraints**:
 - Each student can take at most one subject per time slot
 - For each chosen subject: `Σ_s a[u,t,s] + uMiss[u,t] = 1` (must be assigned or marked as unassigned)

@@ -139,6 +139,25 @@ def load_fixed_sections_csv(path: Optional[str]) -> Dict[str, int]:
     return subs
 
 
+def max_students_seatable(demands: List[int], maxcaps: List[int], section_limits: List[int], room_slots: int) -> int:
+    """교실(시간대×교실) room_slots개로 앉힐 수 있는 학생-과목 건수의 상한.
+
+    과목 i는 반을 section_limits[i]개까지 열 수 있고 한 반에 maxcaps[i]명까지 들어간다.
+    과목별로 k번째 반이 추가로 앉히는 인원은 min(maxcap, 남은 수요)로 점점 줄어들기 때문에,
+    추가 인원이 큰 반부터 room_slots개를 고르면 최댓값이 된다. 시간표 충돌은 무시하므로
+    실제로 배정 가능한 수는 이 값 이하이다.
+    """
+    gains = []
+    for demand, maxcap, limit in zip(demands, maxcaps, section_limits):
+        for k in range(max(0, limit)):
+            gain = min(maxcap, demand - maxcap * k)
+            if gain <= 0:
+                break
+            gains.append(gain)
+    gains.sort(reverse=True)
+    return sum(gains[:max(0, room_slots)])
+
+
 def read_students_xlsx(xlsx_path: str, target_group: Optional[Union[str, Iterable[str]]] = None) -> Tuple[List[Dict], List[str]]:
     """Read either supported layout using the same rules as the web preview."""
     workbook = read_student_workbook(xlsx_path, target_group=target_group)
@@ -507,7 +526,7 @@ def build_and_solve(students: List[Dict],
     phase1_status = None
     phase1_status_name = "SKIPPED"
     phase1_time_used = 0.0
-    unassigned_lower_bound = None  # 증명된 미배정 하한 (unified 모드에서만 계산)
+    unassigned_lower_bound = None  # 증명된 미배정 하한 (구조적 하한 + unified 모드의 솔버 하한)
     balance_info = None            # 분반 균형 조정 결과 (unified 모드에서만 수행)
 
     # Weights for objectives
@@ -523,8 +542,30 @@ def build_and_solve(students: List[Dict],
         if num_choices > S:
             min_theoretical_unassigned += (num_choices - S)
     
+    # 교실 수 기준 하한: 솔버의 LP 완화는 반을 소수 개로 쪼갤 수 있어 이 한계를 스스로 찾지 못한다
+    # (어려운 사례에서 솔버 하한 0, 이 계산은 20). 미리 계산해 제약으로 넣으면 솔버가 그만큼의
+    # 하한을 바로 알고, 그 값에 닿으면 더 찾지 않고 끝낼 수 있다.
+    extra_room_slots = S * extra_rooms_per_slot
+    if extra_total_limit is not None:
+        extra_room_slots = min(extra_room_slots, int(extra_total_limit))
+    room_slots_available = S * rooms_per_slot + extra_room_slots
+    subject_demands = [demand.get(t, 0) for t in subjects_sorted]
+    subject_maxcaps = [maxcap_of(t) for t in subjects_sorted]
+    sections_needed = sum(math.ceil(d / mc) for d, mc in zip(subject_demands, subject_maxcaps))
+    room_bound_unassigned = total_choices - max_students_seatable(
+        subject_demands,
+        subject_maxcaps,
+        [min(section_upper_bounds[t], sum(slot_upper_bounds[(t, s)] for s in S_idx)) for t in T_idx],
+        room_slots_available,
+    )
+    structural_lower_bound = max(min_theoretical_unassigned, room_bound_unassigned)
+    if uMiss and structural_lower_bound > 0:
+        model.Add(sum(uMiss.values()) >= structural_lower_bound)
+    unassigned_lower_bound = structural_lower_bound
+
     print(f"[INFO] Total student-subject pairs: {total_choices}")
     print(f"[INFO] Theoretical minimum unassigned (due to slot limits): {min_theoretical_unassigned}")
+    print(f"[INFO] Minimum unassigned from room/section limits: {room_bound_unassigned}")
     print(f"[INFO] Optimization mode: {'LEXICOGRAPHIC (legacy)' if use_lexicographic else 'UNIFIED (recommended)'}")
     
     if use_lexicographic:
@@ -763,7 +804,7 @@ def build_and_solve(students: List[Dict],
                              + W_EXTRA * S * extra_rooms_per_slot)
             if max_secondary < W_UNASSIGNED:
                 bound = math.floor(solver.BestObjectiveBound() + 1e-6)
-                unassigned_lower_bound = max(min_theoretical_unassigned, bound // W_UNASSIGNED)
+                unassigned_lower_bound = max(structural_lower_bound, bound // W_UNASSIGNED)
                 unassigned_lower_bound = min(unassigned_lower_bound, best_unassigned)
             phase1_status_name = "UNIFIED_" + solver.StatusName(status)
             print(f"[INFO] Optimization completed: status={solver.StatusName(status)}, "
@@ -1045,6 +1086,15 @@ def build_and_solve(students: List[Dict],
         rep_lines.append(f"Theoretical minimum unassigned (slot limits): {min_theoretical_unassigned}")
         if unassigned_lower_bound is not None:
             rep_lines.append(f"Proven lower bound on unassigned: {unassigned_lower_bound}")
+            if room_bound_unassigned > 0:
+                if sections_needed > room_slots_available:
+                    reason = f"최대 정원으로 채워도 필요한 반 {sections_needed}개, 열 수 있는 교실 {room_slots_available}개"
+                else:
+                    reason = "지정한 반 수·과목별 제한으로는 모든 신청을 수용할 수 없음"
+                rep_lines.append(
+                    f"  → 교실·반 수 한도 때문에 최소 {room_bound_unassigned}건은 배정할 수 없습니다 ({reason}). "
+                    "더 줄이려면 교실 수·최대 정원·개설 반 수를 늘려야 합니다."
+                )
             if status == cp_model.FEASIBLE:
                 if total_unassigned <= unassigned_lower_bound:
                     rep_lines.append("  → 미배정 수는 더 줄일 수 없습니다. (남은 개선 여지는 정원 초과·추가 교실뿐입니다.)")
