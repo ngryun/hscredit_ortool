@@ -377,44 +377,22 @@ def build_and_solve(students: List[Dict],
         cap_t = cap_of(tname)
         maxcap_t = maxcap_of(tname)
         fixed_total = fixed_sections_resolved.get(tname)
-        if demand_t > 0:
-            preferred_sections = math.ceil(demand_t / max(1, cap_t))
-            min_sections_cap = math.ceil(demand_t / max(1, maxcap_t))
-            buffer = 1 if preferred_sections <= 2 else 2
-            total_upper_candidate = preferred_sections + buffer
-        else:
-            preferred_sections = 0
-            min_sections_cap = 0
-            total_upper_candidate = 0
-        if fixed_total is not None:
-            total_lower = max(0, int(fixed_total))
-            total_upper = total_lower
-        else:
-            total_lower = min_sections_cap
-            total_upper = max(total_lower, total_upper_candidate)
+        slot_upper = rooms_per_slot + extra_rooms_per_slot
+        if fixed_total is None:
+            # Even if every applicant needs the same slot, this many sections seats them at cap.
+            slot_upper = min(slot_upper, (demand_t + cap_t - 1) // cap_t)
         mps = max_sections_per_slot_of(tname)
-        if mps is not None and mps >= 0:
-            total_upper = min(total_upper, int(mps) * S)
-        max_total_limit = max_total_sections_of(tname)
-        if max_total_limit is not None and max_total_limit >= 0:
-            total_upper = min(total_upper, int(max_total_limit))
-        if demand_t == 0 and fixed_total is None:
-            total_upper = 0
-        total_upper = max(total_upper, total_lower)
-        section_upper_bounds[t] = total_upper
+        if mps is not None:
+            slot_upper = min(slot_upper, mps)
 
+        # Conflicting timetables can require a separate section for each applicant.
+        total_upper = min(S * slot_upper, demand_t if fixed_total is None else fixed_total)
+        max_total_limit = max_total_sections_of(tname)
+        if max_total_limit is not None:
+            total_upper = min(total_upper, max_total_limit)
+        section_upper_bounds[t] = total_upper
+        slot_upper = min(slot_upper, total_upper)
         for s in S_idx:
-            slot_upper = total_upper
-            if demand_t > 0 and fixed_total is None:
-                per_slot_load = math.ceil(demand_t / max(1, S))
-                slot_upper = min(slot_upper, per_slot_load + 1)
-                # Absolute maximum: if all students for this subject go to one slot
-                absolute_max = math.ceil(demand_t / max(1, cap_t))
-                slot_upper = min(slot_upper, absolute_max)
-            if mps is not None and mps >= 0:
-                slot_upper = min(slot_upper, int(mps))
-            slot_upper = min(slot_upper, rooms_per_slot + extra_rooms_per_slot)
-            slot_upper = max(0, slot_upper)
             slot_upper_bounds[(t,s)] = slot_upper
             n[(t,s)] = model.NewIntVar(0, slot_upper, f"n_t{t}_s{s}")
             # Tighter over bound: cannot exceed total demand for this subject
@@ -555,7 +533,7 @@ def build_and_solve(students: List[Dict],
     room_bound_unassigned = total_choices - max_students_seatable(
         subject_demands,
         subject_maxcaps,
-        [min(section_upper_bounds[t], sum(slot_upper_bounds[(t, s)] for s in S_idx)) for t in T_idx],
+        [section_upper_bounds[t] for t in T_idx],
         room_slots_available,
     )
     structural_lower_bound = max(min_theoretical_unassigned, room_bound_unassigned)

@@ -59,6 +59,40 @@ def test_fixed_sections_allow_small_classes_in_one_slot(tmp_path):
     assert assignments.section_label.nunique() == 2
 
 
+def test_auto_sections_cover_three_different_free_slots(tmp_path):
+    # ABC occupy distinct slots. The other three students each have a different slot free for X.
+    fixed = tmp_path / "fixed.csv"
+    fixed.write_text("subject,total_sections\nA,1\nB,1\nC,1\n", encoding="utf-8")
+    students = [
+        dict(student_id=str(i), name=f"학생{i}", choices=list(choices))
+        for i, choices in enumerate(["ABC", "XAB", "XBC", "XAC"])
+    ]
+    sections, assignments, _ = solve(
+        students=students, subjects_all=list("ABCX"), slots_g=3, rooms_per_slot=2,
+        fixed_sections_csv=str(fixed),
+    )
+    assert (assignments.status == "assigned").sum() == 12
+    assert not assignments.duplicated(["student_id", "slot"]).any()
+    x_sections = sections[sections.subject == "X"]
+    assert x_sections.slot.nunique() == 3
+    assert x_sections.num_sections.sum() == 3
+
+
+def test_auto_sections_can_concentrate_demand_in_one_slot(tmp_path):
+    # All four students have the same slot free for X, with one seat per X section.
+    fixed = tmp_path / "fixed.csv"
+    fixed.write_text("subject,total_sections\nA,1\nB,1\nC,1\n", encoding="utf-8")
+    caps = tmp_path / "caps.csv"
+    caps.write_text("subject,cap,maxcap\nX,1,1\n", encoding="utf-8")
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=list("ABCX")) for i in range(4)]
+    sections, assignments, _ = solve(
+        students=students, subjects_all=list("ABCX"), slots_g=4, rooms_per_slot=4,
+        fixed_sections_csv=str(fixed), caps_override_csv=str(caps),
+    )
+    assert (assignments.status == "assigned").sum() == 16
+    assert sections.loc[sections.subject == "X", "num_sections"].tolist() == [4]
+
+
 @pytest.mark.parametrize("students", [[], [dict(student_id="1", name="학생", choices=[])]])
 def test_empty_choices_keep_output_schema(students):
     sections, assignments, report = solve(students=students)
