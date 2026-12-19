@@ -451,11 +451,11 @@ def index():
               <div id=\"subject-preview-wrap\" class=\"mb-4 hidden rounded-lg border border-stone-200 bg-white shadow-inner\">
                 <div class=\"flex flex-col gap-2 border-b border-stone-200 p-3 md:flex-row md:items-center md:justify-between\">
                   <div>
-                    <div class=\"text-sm font-medium text-stone-900\">과목별 추천 반수</div>
-                    <p class=\"text-xs text-stone-500\">현재 정원 기준 추천 반수가 자동으로 고정됩니다. 값을 수정하거나 비워두면 해당 과목만 조정됩니다.</p>
+                    <div class=\"text-sm font-medium text-stone-900\">과목별 개설 반 수</div>
+                    <p class=\"text-xs text-stone-500\">기본값은 자동입니다. 반 수를 고정할 과목만 숫자를 입력하세요.</p>
                   </div>
                   <div class=\"flex gap-2\">
-                    <button id=\"apply-section-recommend\" type=\"button\" class=\"rounded-md border border-sage-300 px-3 py-1 text-sm text-sage-700 hover:bg-sage-50\">추천값 다시 적용</button>
+                    <button id=\"apply-section-recommend\" type=\"button\" class=\"rounded-md border border-sage-300 px-3 py-1 text-sm text-sage-700 hover:bg-sage-50\">추천값으로 고정</button>
                     <button id=\"release-all-sections\" type=\"button\" class=\"rounded-md border border-stone-300 px-3 py-1 text-sm text-stone-600 hover:bg-stone-50\">모두 자동</button>
                   </div>
                 </div>
@@ -465,16 +465,16 @@ def index():
                       <tr>
                         <th class=\"px-3 py-2 text-left font-medium text-stone-700\">과목</th>
                         <th class=\"px-3 py-2 text-right font-medium text-stone-700\">선택인원</th>
-                        <th class=\"px-3 py-2 text-right font-medium text-stone-700\">권장 반수</th>
-                        <th class=\"px-3 py-2 text-left font-medium text-stone-700\">개설 반수</th>
-                        <th class=\"px-3 py-2 text-right font-medium text-stone-700\">평균 학생수</th>
+                        <th class=\"px-3 py-2 text-right font-medium text-stone-700\">권장 반 수</th>
+                        <th class=\"px-3 py-2 text-left font-medium text-stone-700\">개설 반 수</th>
+                        <th class=\"px-3 py-2 text-right font-medium text-stone-700\">평균 학생 수</th>
                       </tr>
                     </thead>
                     <tbody id=\"subject-preview-body\" class=\"divide-y divide-stone-100 bg-white\"></tbody>
                   </table>
                 </div>
                 <div class=\"border-t border-stone-200 p-3 text-xs text-stone-500\">
-                  값이 비어 있으면 해당 과목은 자동으로 결정됩니다. 입력값을 바꾸면 그 숫자로 분반 수가 고정됩니다.
+                  자동 편성 시 평균 학생 수는 권장 반 수 기준 예상치입니다. 입력한 숫자를 지우면 자동으로 돌아갑니다.
                 </div>
               </div>
 
@@ -637,10 +637,10 @@ def index():
         let lastProgress = null;  // latest progress payload
         let subjectConstraints = {{}};  // subject name -> {{maxPerSlot}}
         let currentModalSubject = null;  // currently editing subject in modal
-        let fixedSectionTargets = {{}};
+        const fixedSectionTargets = new Map();
         const normalizeGroupValue = (val) => (val === undefined || val === null) ? '' : String(val).trim();
         let currentGroupFilter = new Set();
-        let subjectCounts = {{}};
+        let subjectCounts = Object.create(null);
         let currentJobId = null;          // latest job id (may be running)
         let latestPivotJobId = null;      // job id tied to the pivot currently rendered
         let rowOrderMode = 'total';       // 'total' | 'manual'
@@ -1131,18 +1131,14 @@ def index():
               subjectPreviewWrap.classList.remove('hidden');
               return;
             }}
-            subjectCounts = {{}};
+            subjectCounts = Object.create(null);
             const rows = list.map((s) => {{
               const name = (s?.name ?? '').toString().trim();
               if (!name) return '';
               const count = Number(s?.count ?? 0);
               subjectCounts[name] = count;
               const recommended = recommendedSections(count);
-              if (!(name in fixedSectionTargets)) {{
-                fixedSectionTargets[name] = recommended > 0 ? recommended : null;
-              }}
-              const lockedValue = fixedSectionTargets[name];
-              const displayVal = (lockedValue === 0 || lockedValue) ? lockedValue : '';
+              const displayVal = fixedSectionTargets.get(name) ?? '';
               const effectiveSections = displayVal !== '' ? Number(displayVal) : (recommended > 0 ? recommended : 0);
               const averageText = effectiveSections > 0 ? (count / effectiveSections).toFixed(1) : '-';
               const safeName = escapeHtml(name);
@@ -1171,12 +1167,10 @@ def index():
                   <td class="px-3 py-2 align-top">
                     <div class="flex items-center gap-2">
                       <input type="number" min="0" class="section-input w-20 rounded-md border border-stone-300 px-2 py-1 text-right"
-                        data-subject="${{safeName}}" data-recommended="${{recommended}}" value="${{displayVal === '' ? '' : displayVal}}"
-                        placeholder="${{recommended || ''}}" />
+                        data-subject="${{safeName}}" value="${{displayVal}}" placeholder="자동" />
                       <button type="button" class="section-reset text-xs text-stone-500 hover:text-stone-700"
-                        data-subject="${{safeName}}" data-recommended="${{recommended}}">↺</button>
+                        data-subject="${{safeName}}" data-recommended="${{recommended}}" title="권장 반 수로 고정">↺</button>
                     </div>
-                    <p class="mt-1 text-xs text-stone-400">비워두면 자동 결정</p>
                   </td>
                   <td class="px-3 py-2 text-right align-top">
                     <span class="avg-text" data-subject="${{safeName}}" data-count="${{count}}" data-recommended="${{recommended}}">${{averageText}}</span>
@@ -1201,21 +1195,17 @@ def index():
         if (applySectionRecommendBtn) {{
           applySectionRecommendBtn.addEventListener('click', () => {{
             if (!lastInspect) return;
-            const subjects = Array.isArray(lastInspect.subjects) ? lastInspect.subjects : [];
-            subjects.forEach((s) => {{
-              const name = (s?.name ?? '').toString().trim();
-              if (!name) return;
-              const rec = recommendedSections(Number(s?.count ?? 0));
-              fixedSectionTargets[name] = rec > 0 ? rec : null;
+            Object.entries(subjectCounts).forEach(([name, count]) => {{
+              const rec = recommendedSections(count);
+              if (rec > 0) fixedSectionTargets.set(name, rec);
+              else fixedSectionTargets.delete(name);
             }});
             renderSubjectPreview(lastInspect);
           }});
         }}
         if (releaseAllSectionsBtn) {{
           releaseAllSectionsBtn.addEventListener('click', () => {{
-            Object.keys(fixedSectionTargets).forEach((key) => {{
-              fixedSectionTargets[key] = null;
-            }});
+            fixedSectionTargets.clear();
             if (lastInspect) renderSubjectPreview(lastInspect);
           }});
         }}
@@ -1224,19 +1214,8 @@ def index():
           const subj = inputEl?.dataset?.subject;
           if (!subj) return;
           const raw = inputEl.value.trim();
-          if (raw === '') {{
-            fixedSectionTargets[subj] = null;
-            updateAverageDisplay(subj);
-            return;
-          }}
-          let val = parseInt(raw, 10);
-          if (!Number.isFinite(val)) {{
-            fixedSectionTargets[subj] = null;
-            updateAverageDisplay(subj);
-            return;
-          }}
-          if (val < 0) val = 0;
-          fixedSectionTargets[subj] = val;
+          if (raw === '') fixedSectionTargets.delete(subj);
+          else fixedSectionTargets.set(subj, Number(raw));
           updateAverageDisplay(subj);
         }}
 
@@ -1244,12 +1223,11 @@ def index():
           const subj = btn?.dataset?.subject;
           if (!subj) return;
           const rec = parseInt(btn.dataset.recommended || '0', 10);
-          fixedSectionTargets[subj] = rec > 0 ? rec : null;
           const target = Array.from(subjectPreviewBody.querySelectorAll('.section-input')).find((el) => el.dataset.subject === subj);
           if (target) {{
             target.value = rec > 0 ? rec : '';
+            handleSectionInput(target);
           }}
-          updateAverageDisplay(subj);
         }}
 
         function updateAverageDisplay(subjectName) {{
@@ -1264,7 +1242,7 @@ def index():
             const val = input.value.trim();
             if (val !== '') sections = Number(val);
           }}
-          if (sections === null || !Number.isFinite(sections) || sections <= 0) {{
+          if (sections === null) {{
             sections = recommended > 0 ? recommended : null;
           }}
           if (sections && sections > 0) {{
@@ -1293,7 +1271,7 @@ def index():
           }}
           groupRow.classList.add('hidden');
           applyGroupFilter([]);
-          fixedSectionTargets = {{}};
+          fixedSectionTargets.clear();
           lastInspect = null;
           errBox.classList.add('hidden');
           subjectPreviewBody.innerHTML = '';
@@ -1575,13 +1553,9 @@ def index():
             const sectionTotalsInput = document.createElement('input');
             sectionTotalsInput.type = 'hidden';
             sectionTotalsInput.name = 'section_totals_json';
-            const sectionPayload = {{}};
-            Object.entries(fixedSectionTargets).forEach(([subject, value]) => {{
-              if (value === null || value === undefined || value === '') return;
-              const num = parseInt(value, 10);
-              if (!Number.isFinite(num)) return;
-              sectionPayload[subject] = num;
-            }});
+            const sectionPayload = Object.fromEntries(
+              [...fixedSectionTargets].filter(([subject]) => Object.hasOwn(subjectCounts, subject))
+            );
             sectionTotalsInput.value = JSON.stringify(sectionPayload);
             form.appendChild(sectionTotalsInput);
 

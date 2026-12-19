@@ -59,8 +59,9 @@ def test_fixed_sections_allow_small_classes_in_one_slot(tmp_path):
     assert assignments.section_label.nunique() == 2
 
 
-def test_auto_sections_cover_three_different_free_slots(tmp_path):
-    # ABC occupy distinct slots. The other three students each have a different slot free for X.
+@pytest.mark.parametrize("fix_abc", [False, True])
+def test_auto_sections_cover_three_different_free_slots(tmp_path, fix_abc):
+    # With ABC fixed, the other three students each have a different slot free for X.
     fixed = tmp_path / "fixed.csv"
     fixed.write_text("subject,total_sections\nA,1\nB,1\nC,1\n", encoding="utf-8")
     students = [
@@ -69,13 +70,36 @@ def test_auto_sections_cover_three_different_free_slots(tmp_path):
     ]
     sections, assignments, _ = solve(
         students=students, subjects_all=list("ABCX"), slots_g=3, rooms_per_slot=2,
-        fixed_sections_csv=str(fixed),
+        fixed_sections_csv=str(fixed) if fix_abc else None,
     )
     assert (assignments.status == "assigned").sum() == 12
     assert not assignments.duplicated(["student_id", "slot"]).any()
-    x_sections = sections[sections.subject == "X"]
-    assert x_sections.slot.nunique() == 3
-    assert x_sections.num_sections.sum() == 3
+    if fix_abc:
+        x_sections = sections[sections.subject == "X"]
+        assert x_sections.slot.nunique() == 3
+        assert x_sections.num_sections.sum() == 3
+
+
+@pytest.mark.parametrize("use_lexicographic", [False, True])
+def test_auto_sections_minimize_classes_after_assigning_all_choices(use_lexicographic):
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["A", "B"]) for i in range(20)]
+    sections, assignments, _ = solve(
+        students=students, subjects_all=["A", "B"], slots_g=4, rooms_per_slot=2,
+        use_lexicographic=use_lexicographic,
+    )
+    assert (assignments.status == "assigned").sum() == 40
+    assert sections.groupby("subject").num_sections.sum().to_dict() == {"A": 1, "B": 1}
+
+
+@pytest.mark.parametrize("extra_rooms, expected_sections", [(0, 1), (1, 2)])
+def test_auto_sections_prioritize_assignments_then_overflow_cost(extra_rooms, expected_sections):
+    # A second room costs less than one overflow seat. Without it all 29 still fit.
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["A"]) for i in range(29)]
+    sections, assignments, _ = solve(
+        students=students, rooms_per_slot=1, extra_rooms_per_slot=extra_rooms,
+    )
+    assert (assignments.status == "assigned").sum() == 29
+    assert sections.num_sections.sum() == expected_sections
 
 
 def test_auto_sections_can_concentrate_demand_in_one_slot(tmp_path):

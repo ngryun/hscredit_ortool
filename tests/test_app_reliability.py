@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import time
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -77,6 +78,75 @@ def test_valid_settings_reach_optimizer(client, monkeypatch):
     assert pd.read_csv(args[11]).iloc[0]["total_sections"] == 2
 
 
+def completed_job(client, job):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        status = client.get(f"/jobs/{job}").json()
+        if status["status"] in ("DONE", "ERROR"):
+            assert status["status"] == "DONE", status
+            return status
+        time.sleep(0.02)
+    pytest.fail(f"Job {job} did not finish in 20 seconds")
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_browser_only_fixes_explicit_section_counts(client, monkeypatch, manual):
+    playwright = pytest.importorskip("playwright.sync_api")
+    monkeypatch.setattr(web, "SOLVER_TIME_LIMIT", 5)
+    monkeypatch.setattr(web, "SOLVER_WORKERS", 1)
+    web.REPORTS_DIR.mkdir()
+    book = io.BytesIO()
+    pd.DataFrame([
+        {"학번": i, "이름": f"학생{i}", **{s: int(s in choices) for s in "ABCX"}}
+        for i, choices in enumerate(["ABC", "XAB", "XBC", "XAC"], start=1)
+    ]).to_excel(book, index=False)
+
+    def serve(route):
+        request = route.request
+        if request.url not in ("http://testserver/", "http://testserver/inspect", "http://testserver/run"):
+            return route.abort()
+        response = client.request(request.method, request.url, content=request.post_data_buffer,
+                                  headers={"content-type": request.headers.get("content-type", "")})
+        route.fulfill(status=response.status_code, content_type=response.headers["content-type"],
+                      body=response.content)
+
+    with playwright.sync_playwright() as pw:
+        channel = None if Path(pw.chromium.executable_path).exists() else "chrome"
+        browser = pw.chromium.launch(channel=channel)
+        page = browser.new_page()
+        page.set_default_timeout(5000)
+        page.route("**/*", serve)
+        page.goto("http://testserver/")
+        page.locator('input[name="xlsx"]').set_input_files(
+            {"name": "choices.xlsx", "mimeType": "application/octet-stream", "buffer": book.getvalue()}
+        )
+        inputs = page.locator(".section-input")
+        playwright.expect(inputs).to_have_count(4)
+        assert [field.input_value() for field in inputs.all()] == [""] * 4
+        page.locator('input[name="slots"]').fill("3")
+        page.locator('input[name="rooms"]').fill("2")
+        page.locator('input[name="extra"]').fill("0")
+        if manual:
+            page.locator("#apply-section-recommend").click()
+            assert [field.input_value() for field in inputs.all()] == ["1"] * 4
+            page.locator("#release-all-sections").click()
+            inputs.first.fill("2")
+            page.locator('input[name="cap"]').fill("3")
+        with page.expect_response("http://testserver/run") as response:
+            page.locator("#run-submit").click()
+        job = response.value.json()["job"]
+        browser.close()
+
+    status = completed_job(client, job)
+    assert status["summary"]["total_assigned"] == 12
+    assert status["summary"]["total_unassigned"] == 0
+    if manual:
+        fixed = pd.read_csv(io.BytesIO(client.get(status["section_totals"]).content))
+        assert fixed.to_dict("records") == [{"subject": "A", "total_sections": 2}]
+    else:
+        assert "section_totals" not in status
+
+
 def test_launch_failure_sets_error_and_schedules_cleanup(client, monkeypatch, tmp_path):
     async def fail_launch(*args, **kwargs):
         raise OSError("test launch failure")
@@ -112,13 +182,7 @@ def test_real_web_optimizer_and_export(client, monkeypatch):
     response = client.post("/run", files={"xlsx": ("input.xlsx", workbook())})
     assert response.status_code == 200
     job = response.json()["job"]
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        status = client.get(f"/jobs/{job}").json()
-        if status["status"] in ("DONE", "ERROR"):
-            break
-        time.sleep(0.02)
-    assert status["status"] == "DONE", status
+    status = completed_job(client, job)
     assert status["summary"]["total_assigned"] == 2
     assert status["summary"]["total_unassigned"] == 0
     assert status["pivot"]

@@ -15,8 +15,8 @@ We decide:
 - over[t,s]: excess over capacity for (t,s), bounded by (maxCap - cap)*n[t,s]
 - extra[s]: extra sections beyond rooms_per_slot (bounded by extra_rooms_per_slot)
 
-Objective:
-Minimize W1 * sum(uMiss) + W2 * sum(over) + W3 * sum(extra)
+Objective, in priority order:
+Minimize unassigned choices, then 10 * sum(over) + sum(extra), then sum(n).
 
 Hard constraints enforced:
 - Each student can take at most one subject per slot
@@ -496,10 +496,10 @@ def build_and_solve(students: List[Dict],
     #    - Guarantees unassigned minimization via very high weight
     # 2. Lexicographic (legacy): Two-phase solve
     #    - Phase1: minimize unassigned only
-    #    - Phase2: fix unassigned, minimize overflow/extra
+    #    - Phase2: fix unassigned, minimize overflow/extra and break ties by section count
     # ==========================================================================
     
-    sum_unassigned_expr = sum(uMiss[(u,t)] for (u,t) in uMiss.keys()) if uMiss else None
+    sum_unassigned_expr = sum(uMiss.values())
     best_unassigned = None
     phase1_status = None
     phase1_status_name = "SKIPPED"
@@ -507,13 +507,8 @@ def build_and_solve(students: List[Dict],
     unassigned_lower_bound = None  # 증명된 미배정 하한 (구조적 하한 + unified 모드의 솔버 하한)
     balance_info = None            # 분반 균형 조정 결과 (unified 모드에서만 수행)
 
-    # Weights for objectives
-    W_UNASSIGNED = 10**9  # Unassigned has absolute priority
-    W_OVER = 10**3        # Overflow penalty
-    W_EXTRA = 10**2       # Extra room penalty
-    
     # Compute theoretical bounds for validation
-    total_choices = len(uMiss) if uMiss else 0
+    total_choices = len(uMiss)
     min_theoretical_unassigned = 0
     for u in U_idx:
         num_choices = sum(1 for t in T_idx if chosen_map[u][t])
@@ -527,6 +522,17 @@ def build_and_solve(students: List[Dict],
     if extra_total_limit is not None:
         extra_room_slots = min(extra_room_slots, int(extra_total_limit))
     room_slots_available = S * rooms_per_slot + extra_room_slots
+    # 한 단계의 비용 1이 그 아래 단계의 전체 비용보다 크도록 가중치를 정한다.
+    # 초과 인원은 전체 신청 건수를 넘을 수 없으므로 여분의 초과 변수 값도 제한한다.
+    total_overflow = sum(over.values())
+    model.Add(total_overflow <= total_choices)
+    overflow_cost = 10
+    room_cost = overflow_cost * total_overflow + sum(extra.values())
+    max_sections = min(room_slots_available, sum(section_upper_bounds.values()))
+    cost_weight = max_sections + 1
+    unassigned_weight = (overflow_cost * total_choices + extra_room_slots + 1) * cost_weight
+    section_objective = cost_weight * room_cost + sum(n.values())
+
     subject_demands = [demand.get(t, 0) for t in subjects_sorted]
     subject_maxcaps = [maxcap_of(t) for t in subjects_sorted]
     sections_needed = sum(math.ceil(d / mc) for d, mc in zip(subject_demands, subject_maxcaps))
@@ -538,7 +544,7 @@ def build_and_solve(students: List[Dict],
     )
     structural_lower_bound = max(min_theoretical_unassigned, room_bound_unassigned)
     if uMiss and structural_lower_bound > 0:
-        model.Add(sum(uMiss.values()) >= structural_lower_bound)
+        model.Add(sum_unassigned_expr >= structural_lower_bound)
     unassigned_lower_bound = structural_lower_bound
 
     print(f"[INFO] Total student-subject pairs: {total_choices}")
@@ -550,7 +556,7 @@ def build_and_solve(students: List[Dict],
         # ======================================================================
         # LEXICOGRAPHIC MODE (Legacy, improved)
         # ======================================================================
-        if sum_unassigned_expr is not None:
+        if uMiss:
             # Phase 1: Minimize unassigned only
             model.Minimize(sum_unassigned_expr)
             
@@ -619,11 +625,8 @@ def build_and_solve(students: List[Dict],
             for variable in [*a.values(), *uMiss.values(), *n.values(), *over.values(), *extra.values()]:
                 model.AddHint(variable, solver_phase1.Value(variable))
         
-        # Phase 2: Minimize overflow and extra rooms
-        obj_terms = []
-        obj_terms += [W_OVER * over[(t,s)] for t in T_idx for s in S_idx]
-        obj_terms += [W_EXTRA * extra[s] for s in S_idx]
-        model.Minimize(sum(obj_terms))
+        # Phase 2: Minimize overflow and extra rooms, then section count.
+        model.Minimize(section_objective)
         
         solver = cp_model.CpSolver()
         remaining = float("inf")
@@ -690,14 +693,7 @@ def build_and_solve(students: List[Dict],
         # ======================================================================
         # UNIFIED MODE (Recommended)
         # ======================================================================
-        # Build unified objective with priority weights
-        obj_terms = []
-        if sum_unassigned_expr is not None:
-            obj_terms.append(W_UNASSIGNED * sum_unassigned_expr)
-        obj_terms += [W_OVER * over[(t,s)] for t in T_idx for s in S_idx]
-        obj_terms += [W_EXTRA * extra[s] for s in S_idx]
-        
-        model.Minimize(sum(obj_terms))
+        model.Minimize(unassigned_weight * sum_unassigned_expr + section_objective)
         
         # Configure solver
         solver = cp_model.CpSolver()
@@ -775,15 +771,10 @@ def build_and_solve(students: List[Dict],
         # Extract best_unassigned from solution
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             best_unassigned = sum(int(solver.Value(v)) for v in uMiss.values()) if uMiss else 0
-            # 목적함수 하한에서 "미배정이 이 값 밑으로는 내려갈 수 없다"는 증명된 하한을 뽑는다.
-            # 목적함수 = W_UNASSIGNED*미배정 + (초과·추가교실 항), 뒤 항의 최댓값이 W_UNASSIGNED보다
-            # 작을 때만 floor(하한 / W_UNASSIGNED)가 미배정의 유효한 하한이 된다.
-            max_secondary = (W_OVER * sum(maxcap_of(t) * section_upper_bounds[i] for i, t in enumerate(subjects_sorted))
-                             + W_EXTRA * S * extra_rooms_per_slot)
-            if max_secondary < W_UNASSIGNED:
-                bound = math.floor(solver.BestObjectiveBound() + 1e-6)
-                unassigned_lower_bound = max(structural_lower_bound, bound // W_UNASSIGNED)
-                unassigned_lower_bound = min(unassigned_lower_bound, best_unassigned)
+            # 초과·추가 교실 비용과 반 수의 합은 항상 미배정 한 건의 가중치보다 작다.
+            bound = math.floor(solver.BestObjectiveBound() + 1e-6)
+            unassigned_lower_bound = max(structural_lower_bound, bound // unassigned_weight)
+            unassigned_lower_bound = min(unassigned_lower_bound, best_unassigned)
             phase1_status_name = "UNIFIED_" + solver.StatusName(status)
             print(f"[INFO] Optimization completed: status={solver.StatusName(status)}, "
                   f"unassigned={best_unassigned}, time={solver.WallTime():.2f}s")
@@ -791,7 +782,7 @@ def build_and_solve(students: List[Dict],
             # ------------------------------------------------------------------
             # 분반 인원 균형 조정 (2단계)
             # ------------------------------------------------------------------
-            # 위 풀이는 미배정·정원 초과·추가 교실만 보므로, 같은 과목의 반이 28/28/1명이든
+            # 위 풀이에서 미배정·정원 초과·추가 교실·반 수가 같으면, 같은 과목의 반이 28/28/1명이든
             # 19/19/19명이든 동점이다. 여기서는 위 결과(미배정 수, 초과·추가교실 비용, 과목별
             # 반 수)를 그대로 고정한 채, 과목마다 (가장 큰 반 − 가장 작은 반)의 합만 줄인다.
             # 따라서 1단계 결과가 나빠지는 일은 없고, 실패하면 1단계 해를 그대로 쓴다.
@@ -813,14 +804,11 @@ def build_and_solve(students: List[Dict],
                 hi - lo for hi, lo in (class_size_range(t, n_val, enrolled_val) for t in balance_subjects)
             )
             if balance_time_s > 0 and spread_before > 0:
-                secondary_val = (W_OVER * sum(int(solver.Value(v)) for v in over.values())
-                                 + W_EXTRA * sum(int(solver.Value(v)) for v in extra.values()))
                 hints = [(var, int(solver.Value(var)))
                          for var in [*a.values(), *uMiss.values(), *n.values(), *over.values(), *extra.values()]]
                 if uMiss:
-                    model.Add(sum(uMiss.values()) <= best_unassigned)
-                model.Add(sum(W_OVER * v for v in over.values())
-                          + sum(W_EXTRA * v for v in extra.values()) <= secondary_val)
+                    model.Add(sum_unassigned_expr <= best_unassigned)
+                model.Add(room_cost <= solver.Value(room_cost))
                 for t in T_idx:
                     # 반 수는 1단계 결과 그대로: 균형을 맞추려고 반을 더 열거나 닫지 않는다.
                     model.Add(sum(n[(t, s)] for s in S_idx) == total_sections_val[t])
@@ -1059,7 +1047,7 @@ def build_and_solve(students: List[Dict],
     rep_lines.append(f"Total assignments: {len(assignments_df)-total_unassigned}")
     rep_lines.append(f"Total unassigned (student-subject pairs): {total_unassigned}")
     rep_lines.append(f"Students with at least one unassigned: {students_with_unassigned}")
-    if sum_unassigned_expr is not None:
+    if uMiss:
         rep_lines.append(f"Optimization method: {phase1_status_name} | min_unassigned={best_unassigned if best_unassigned is not None else 'NA'}")
         rep_lines.append(f"Theoretical minimum unassigned (slot limits): {min_theoretical_unassigned}")
         if unassigned_lower_bound is not None:
