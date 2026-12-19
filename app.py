@@ -635,7 +635,7 @@ def index():
         let runStartMs = null;    // client-side ticking timer
         let tickTimer = null;     // interval handle for elapsed seconds
         let lastProgress = null;  // latest progress payload
-        let subjectConstraints = {{}};  // subject name -> {{maxPerSlot}}
+        const subjectConstraints = new Map();
         let currentModalSubject = null;  // currently editing subject in modal
         const fixedSectionTargets = new Map();
         const normalizeGroupValue = (val) => (val === undefined || val === null) ? '' : String(val).trim();
@@ -1045,7 +1045,7 @@ def index():
             const safeSubject = escapeHtml(subject);
             let cells = '';
             // Subject with gear icon
-            const hasConstraints = subjectConstraints[subject] && subjectConstraints[subject].maxPerSlot;
+            const hasConstraints = subjectConstraints.has(subject);
             const constraintIndicator = hasConstraints ?
               '<span class="inline-block w-2 h-2 bg-sage-500 rounded-full ml-1" title="제약 조건 설정됨"></span>' : '';
             cells += `<td class="px-3 py-1 text-left border-b border-stone-100">
@@ -1053,7 +1053,7 @@ def index():
                 <span class="subject-drag-handle text-stone-400 hover:text-stone-600 select-none cursor-move" draggable="true" data-subject-key="${{subjectKey}}" title="드래그하여 과목 순서 변경">⋮⋮</span>
                 <span>${{safeSubject}}</span>
                 ${{constraintIndicator}}
-                <button data-subject="${{safeSubject}}" class="constraint-btn text-stone-400 hover:text-stone-600" title="제약 조건 설정">
+                <button type="button" data-subject="${{safeSubject}}" class="constraint-btn text-stone-400 hover:text-stone-600" title="제약 조건 설정">
                   <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
@@ -1122,16 +1122,15 @@ def index():
           try {{
             const subjects = Array.isArray(info?.subjects) ? info.subjects : [];
             const hasGroupFilter = currentGroupFilter && currentGroupFilter.size > 0;
-            const filtered = hasGroupFilter
+            const list = hasGroupFilter
               ? subjects.filter((s) => currentGroupFilter.has(normalizeGroupValue(s?.group)))
               : subjects;
-            const list = filtered.length ? filtered : subjects;
+            subjectCounts = Object.create(null);
             if (!list.length) {{
               subjectPreviewBody.innerHTML = '<tr><td class=\"px-3 py-3 text-sm text-stone-500\">표시할 과목이 없습니다.</td></tr>';
               subjectPreviewWrap.classList.remove('hidden');
               return;
             }}
-            subjectCounts = Object.create(null);
             const rows = list.map((s) => {{
               const name = (s?.name ?? '').toString().trim();
               if (!name) return '';
@@ -1142,7 +1141,7 @@ def index():
               const effectiveSections = displayVal !== '' ? Number(displayVal) : (recommended > 0 ? recommended : 0);
               const averageText = effectiveSections > 0 ? (count / effectiveSections).toFixed(1) : '-';
               const safeName = escapeHtml(name);
-              const hasOtherConstraints = subjectConstraints[name] && subjectConstraints[name].maxPerSlot;
+              const hasOtherConstraints = subjectConstraints.has(name);
               const indicator = hasOtherConstraints ? '<span class="inline-block w-2 h-2 bg-sage-500 rounded-full" title="기타 제약 있음"></span>' : '';
               const groupLabel = (s?.group ?? '').toString().trim();
               const groupBadge = groupLabel ? `<span class="text-xs px-2 py-0.5 rounded-full bg-sage-100 text-sage-700">${{escapeHtml(groupLabel)}}</span>` : '';
@@ -1153,7 +1152,7 @@ def index():
                       <span class="font-medium text-stone-800 truncate" title="${{safeName}}">${{safeName}}</span>
                       ${{groupBadge}}
                       ${{indicator}}
-                      <button data-subject="${{safeName}}" class="constraint-btn text-stone-400 hover:text-stone-600" title="제약 조건 설정">
+                      <button type="button" data-subject="${{safeName}}" class="constraint-btn text-stone-400 hover:text-stone-600" title="제약 조건 설정">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
                           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
@@ -1271,7 +1270,10 @@ def index():
           }}
           groupRow.classList.add('hidden');
           applyGroupFilter([]);
+          closeConstraintModal();
+          subjectConstraints.clear();
           fixedSectionTargets.clear();
+          subjectCounts = Object.create(null);
           lastInspect = null;
           errBox.classList.add('hidden');
           subjectPreviewBody.innerHTML = '';
@@ -1279,6 +1281,7 @@ def index():
           if (!f) return;
           try {{
             const info = await inspectFile(f);
+            if (inputFile.files[0] !== f) return;
             const groups = (info && Array.isArray(info.groups)) ? info.groups : [];
             // Suggest rooms by class_count
             const roomsInp = form.querySelector('input[name="rooms"]');
@@ -1301,7 +1304,7 @@ def index():
                 thead += '</tr>';
                 const rows = subs.map(s => {{
                   const total = Number(s.count||0).toLocaleString();
-              const hasConstraints = subjectConstraints[s.name] && subjectConstraints[s.name].maxPerSlot;
+              const hasConstraints = subjectConstraints.has(s.name);
                   const constraintIndicator = hasConstraints ?
                     '<span class="inline-block w-2 h-2 bg-sage-500 rounded-full ml-1" title="제약 조건 설정됨"></span>' : '';
                   let cells = '';
@@ -1309,7 +1312,7 @@ def index():
                     <div class="flex items-center gap-2">
                       <span>${{s.name}}</span>
                       ${{constraintIndicator}}
-                      <button data-subject="${{s.name}}" class="constraint-btn text-stone-400 hover:text-stone-600" title="제약 조건 설정">
+                      <button type="button" data-subject="${{s.name}}" class="constraint-btn text-stone-400 hover:text-stone-600" title="제약 조건 설정">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
                           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
@@ -1362,6 +1365,7 @@ def index():
             }}
             renderSubjectPreview(lastInspect);
           }} catch (err) {{
+            if (inputFile.files[0] !== f) return;
             console.warn('inspect error', err);
             errBox.textContent = err.message || String(err);
             errBox.classList.remove('hidden');
@@ -1396,8 +1400,7 @@ def index():
           modalTitle.textContent = `${{subjectName}} - 제약 조건 설정`;
 
           // Load existing constraints
-          const existing = subjectConstraints[subjectName] || {{}};
-          maxPerSlotInput.value = existing.maxPerSlot || '';
+          maxPerSlotInput.value = subjectConstraints.get(subjectName)?.maxPerSlot ?? '';
 
           constraintModal.classList.remove('hidden');
         }}
@@ -1414,11 +1417,10 @@ def index():
 
           if (!maxPerSlot) {{
             // No constraints - remove from object
-            delete subjectConstraints[currentModalSubject];
+            subjectConstraints.delete(currentModalSubject);
           }} else {{
-            const constraints = {{}};
-            if (maxPerSlot) constraints.maxPerSlot = parseInt(maxPerSlot);
-            subjectConstraints[currentModalSubject] = constraints;
+            if (!maxPerSlotInput.reportValidity()) return;
+            subjectConstraints.set(currentModalSubject, {{maxPerSlot: Number(maxPerSlot)}});
           }}
 
           // Re-render current table to show constraint indicators
@@ -1433,7 +1435,7 @@ def index():
 
         function clearConstraints() {{
           if (!currentModalSubject) return;
-          delete subjectConstraints[currentModalSubject];
+          subjectConstraints.delete(currentModalSubject);
 
           // Re-render current table
           if (lastInspect) {{
@@ -1526,6 +1528,12 @@ def index():
         // Make functions globally available (for backward compatibility)
         window.openConstraintModal = openConstraintModal;
 
+        function selectedSettings(settings) {{
+          return Object.fromEntries(
+            [...settings].filter(([subject]) => Object.hasOwn(subjectCounts, subject))
+          );
+        }}
+
         form.addEventListener('submit', async (e) => {{
           e.preventDefault();
           clearDownloads();
@@ -1535,40 +1543,9 @@ def index():
           submitBtn.disabled = true;
           try {{
             const fd = new FormData(form);
-
-            // Add constraint data as a hidden input field instead of direct FormData append
-            console.log('[DEBUG] Current subjectConstraints:', subjectConstraints);
-            const constraintsJsonStr = Object.keys(subjectConstraints).length > 0 ?
-              JSON.stringify(subjectConstraints) : '{{}}';
-            console.log('[DEBUG] Sending constraints JSON:', constraintsJsonStr);
-            console.log('[DEBUG] About to submit form...');
-
-            // Create a hidden input field for constraints
-            const constraintsInput = document.createElement('input');
-            constraintsInput.type = 'hidden';
-            constraintsInput.name = 'constraints_json';
-            constraintsInput.value = constraintsJsonStr;
-            form.appendChild(constraintsInput);
-
-            const sectionTotalsInput = document.createElement('input');
-            sectionTotalsInput.type = 'hidden';
-            sectionTotalsInput.name = 'section_totals_json';
-            const sectionPayload = Object.fromEntries(
-              [...fixedSectionTargets].filter(([subject]) => Object.hasOwn(subjectCounts, subject))
-            );
-            sectionTotalsInput.value = JSON.stringify(sectionPayload);
-            form.appendChild(sectionTotalsInput);
-
-            // Recreate FormData to include the new input
-            const newFd = new FormData(form);
-
-            // Remove the temporary input
-            form.removeChild(constraintsInput);
-            form.removeChild(sectionTotalsInput);
-
-            console.log('[DEBUG] Sending POST request to /run...');
-            const res = await fetch('/run', {{ method: 'POST', body: newFd }});
-            console.log('[DEBUG] Received response:', res.status, res.statusText);
+            fd.set('constraints_json', JSON.stringify(selectedSettings(subjectConstraints)));
+            fd.set('section_totals_json', JSON.stringify(selectedSettings(fixedSectionTargets)));
+            const res = await fetch('/run', {{ method: 'POST', body: fd }});
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || '실행 실패');
             currentJobId = data.job;
@@ -1593,7 +1570,7 @@ def index():
                   tickTimer = setInterval(() => {{
                     const secs = ((Date.now() - runStartMs) / 1000).toFixed(1);
                     const sols = (lastProgress && lastProgress.solutions !== undefined) ? Number(lastProgress.solutions||0).toLocaleString() : '0';
-                    const ua = (lastProgress && lastProgress.unassigned !== undefined) ? ', 미배정 ' + Number(lastProgress.unassigned||0).toLocaleString() : '';
+                    const ua = (lastProgress && lastProgress.unassigned !== undefined) ? ', 미배정 ' + Number(lastProgress.unassigned||0).toLocaleString() + '건' : '';
                     const phase = (lastProgress && lastProgress.stage === 'balance') ? '분반 인원 균형 조정 중' : '계산 중';
                     statusNote.textContent = `${{phase}} · ${{secs}}s · 솔루션 ${{sols}}${{ua}}`;
                   }}, 200);
@@ -1604,7 +1581,7 @@ def index():
                 // Immediate text update (before next tick)
                 const secsNow = ((runStartMs ? (Date.now() - runStartMs) : 0) / 1000).toFixed(1);
                 const solsNow = (lastProgress && lastProgress.solutions !== undefined) ? Number(lastProgress.solutions||0).toLocaleString() : '0';
-                const uaNow = (lastProgress && lastProgress.unassigned !== undefined) ? ', 미배정 ' + Number(lastProgress.unassigned||0).toLocaleString() : '';
+                const uaNow = (lastProgress && lastProgress.unassigned !== undefined) ? ', 미배정 ' + Number(lastProgress.unassigned||0).toLocaleString() + '건' : '';
                 const phaseNow = (lastProgress && lastProgress.stage === 'balance') ? '분반 인원 균형 조정 중' : '계산 중';
                 statusNote.textContent = `${{phaseNow}} · ${{secsNow}}s · 솔루션 ${{solsNow}}${{uaNow}}`;
               }} else if (js.status === 'DONE') {{
@@ -1616,17 +1593,18 @@ def index():
                 runStartMs = null; lastProgress = null;
                 if (js.summary && js.summary.total_unassigned !== undefined) {{
                   const uaNum = Number(js.summary.total_unassigned||0);
-                  const ua = uaNum.toLocaleString();
+                  const students = js.summary.students_with_unassigned;
+                  const people = students == null ? '' : `${{Number(students).toLocaleString()}}명 · `;
                   const lb = js.summary.unassigned_lower_bound;
                   let proof = '';
                   if (js.summary.optimal === true) {{
                     proof = ' 현재 설정에서 더 나은 배정은 없음이 확인되었습니다.';
                   }} else if (lb !== undefined && lb !== null) {{
                     proof = (Number(lb) >= uaNum)
-                      ? ' 미배정은 더 줄일 수 없음이 확인되었습니다.'
-                      : ` 시간 안에 찾은 최선의 결과이며, 미배정은 ${{Number(lb).toLocaleString()}}명 밑으로는 내려갈 수 없습니다.`;
+                      ? ' 미배정 건수는 더 줄일 수 없음이 확인되었습니다.'
+                      : ` 제한 시간 안에 찾은 최선의 결과입니다. 현재 조건에서는 최소 ${{Number(lb).toLocaleString()}}건이 미배정됩니다.`;
                   }}
-                  statusNote.textContent = `미배정 ${{ua}}명으로 최종 완료했습니다.${{proof}}`;
+                  statusNote.textContent = `편성 완료 · 미배정 ${{people}}${{uaNum.toLocaleString()}}건.${{proof}}`;
                 }} else {{
                   statusNote.textContent = '완료되었습니다. 아래 파일을 다운로드하세요.';
                 }}
@@ -2005,12 +1983,6 @@ async def run(request: Request):
             )
             constraints_data = parse_subject_settings(form_data.get("constraints_json"), "과목별 제한")
             section_data = parse_subject_settings(form_data.get("section_totals_json"), "지정 반 수", fixed=True)
-            for subject, total in section_data.items():
-                limits = constraints_data.get(subject, {})
-                if limits.get("maxTotal") is not None and total > limits["maxTotal"]:
-                    raise ValueError(f"{subject}: 지정 반 수가 최대 반 수를 초과합니다.")
-                if limits.get("maxPerSlot") is not None and total > limits["maxPerSlot"] * slots:
-                    raise ValueError(f"{subject}: 지정 반 수가 시간대별 최대 반 수와 충돌합니다.")
             content = await xlsx.read()
             if not content:
                 raise ValueError("업로드한 엑셀 파일이 비어 있습니다.")
@@ -2019,7 +1991,18 @@ async def run(request: Request):
             group_values = [str(g).strip() for g in form_data.getlist("group") if str(g).strip()]
             group = ",".join(group_values) if group_values else None
             # Validate the same workbook the child solver will read before queuing.
-            await asyncio.to_thread(read_student_workbook, io.BytesIO(content), target_group=group)
+            workbook = await asyncio.to_thread(read_student_workbook, io.BytesIO(content), target_group=group)
+            if group and any(column.group for column in workbook.columns):
+                # Filter before the solver can match an excluded name to a different group's tagged subject.
+                selected = set(workbook.subjects)
+                constraints_data = {s: limits for s, limits in constraints_data.items() if s in selected}
+                section_data = {s: total for s, total in section_data.items() if s in selected}
+            for subject, total in section_data.items():
+                limits = constraints_data.get(subject, {})
+                if limits.get("maxTotal") is not None and total > limits["maxTotal"]:
+                    raise ValueError(f"{subject}: 지정 반 수가 최대 반 수를 초과합니다.")
+                if limits.get("maxPerSlot") is not None and total > limits["maxPerSlot"] * slots:
+                    raise ValueError(f"{subject}: 지정 반 수가 시간대별 최대 반 수와 충돌합니다.")
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
 

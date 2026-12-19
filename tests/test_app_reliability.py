@@ -89,21 +89,16 @@ def completed_job(client, job):
     pytest.fail(f"Job {job} did not finish in 20 seconds")
 
 
-@pytest.mark.parametrize("manual", [False, True])
-def test_browser_only_fixes_explicit_section_counts(client, monkeypatch, manual):
+@pytest.fixture
+def page(client, monkeypatch):
     playwright = pytest.importorskip("playwright.sync_api")
     monkeypatch.setattr(web, "SOLVER_TIME_LIMIT", 5)
     monkeypatch.setattr(web, "SOLVER_WORKERS", 1)
     web.REPORTS_DIR.mkdir()
-    book = io.BytesIO()
-    pd.DataFrame([
-        {"학번": i, "이름": f"학생{i}", **{s: int(s in choices) for s in "ABCX"}}
-        for i, choices in enumerate(["ABC", "XAB", "XBC", "XAC"], start=1)
-    ]).to_excel(book, index=False)
 
     def serve(route):
         request = route.request
-        if request.url not in ("http://testserver/", "http://testserver/inspect", "http://testserver/run"):
+        if not request.url.startswith("http://testserver/") or request.url.startswith("http://testserver/asset/"):
             return route.abort()
         response = client.request(request.method, request.url, content=request.post_data_buffer,
                                   headers={"content-type": request.headers.get("content-type", "")})
@@ -117,27 +112,44 @@ def test_browser_only_fixes_explicit_section_counts(client, monkeypatch, manual)
         page.set_default_timeout(5000)
         page.route("**/*", serve)
         page.goto("http://testserver/")
-        page.locator('input[name="xlsx"]').set_input_files(
-            {"name": "choices.xlsx", "mimeType": "application/octet-stream", "buffer": book.getvalue()}
-        )
-        inputs = page.locator(".section-input")
-        playwright.expect(inputs).to_have_count(4)
-        assert [field.input_value() for field in inputs.all()] == [""] * 4
-        page.locator('input[name="slots"]').fill("3")
-        page.locator('input[name="rooms"]').fill("2")
-        page.locator('input[name="extra"]').fill("0")
-        if manual:
-            page.locator("#apply-section-recommend").click()
-            assert [field.input_value() for field in inputs.all()] == ["1"] * 4
-            page.locator("#release-all-sections").click()
-            inputs.first.fill("2")
-            page.locator('input[name="cap"]').fill("3")
-        with page.expect_response("http://testserver/run") as response:
-            page.locator("#run-submit").click()
-        job = response.value.json()["job"]
+        yield page
         browser.close()
 
-    status = completed_job(client, job)
+
+def upload_book(page, content):
+    with page.expect_response("http://testserver/inspect"):
+        page.locator('input[name="xlsx"]').set_input_files(
+            {"name": "choices.xlsx", "mimeType": "application/octet-stream", "buffer": content}
+        )
+    page.locator(".section-input").first.wait_for()
+
+
+def submit_book(page, client):
+    with page.expect_response("http://testserver/run") as response:
+        page.locator("#run-submit").click()
+    return completed_job(client, response.value.json()["job"])
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_browser_only_fixes_explicit_section_counts(client, page, manual):
+    book = io.BytesIO()
+    pd.DataFrame([
+        {"학번": i, "이름": f"학생{i}", **{s: int(s in choices) for s in "ABCX"}}
+        for i, choices in enumerate(["ABC", "XAB", "XBC", "XAC"], start=1)
+    ]).to_excel(book, index=False)
+    upload_book(page, book.getvalue())
+    inputs = page.locator(".section-input")
+    assert [field.input_value() for field in inputs.all()] == [""] * 4
+    page.locator('input[name="slots"]').fill("3")
+    page.locator('input[name="rooms"]').fill("2")
+    page.locator('input[name="extra"]').fill("0")
+    if manual:
+        page.locator("#apply-section-recommend").click()
+        assert [field.input_value() for field in inputs.all()] == ["1"] * 4
+        page.locator("#release-all-sections").click()
+        inputs.first.fill("2")
+        page.locator('input[name="cap"]').fill("3")
+    status = submit_book(page, client)
     assert status["summary"]["total_assigned"] == 12
     assert status["summary"]["total_unassigned"] == 0
     if manual:
@@ -145,6 +157,92 @@ def test_browser_only_fixes_explicit_section_counts(client, monkeypatch, manual)
         assert fixed.to_dict("records") == [{"subject": "A", "total_sections": 2}]
     else:
         assert "section_totals" not in status
+
+
+def grouped_math_book():
+    book = io.BytesIO()
+    rows = [
+        [None] * 6,
+        [None] * 4 + ["1학기", None],
+        [None] * 4 + ["G1", "G2"],
+        [None] * 4 + ["수학", "수학"],
+        [None] * 6,
+        *[[10100 + i, None, None, f"학생{i}", 1, 1] for i in range(1, 41)],
+    ]
+    pd.DataFrame(rows).to_excel(book, index=False, header=False)
+    return book.getvalue()
+
+
+def test_run_ignores_inactive_group_settings(client, monkeypatch):
+    monkeypatch.setattr(web, "SOLVER_WORKERS", 1)
+    web.REPORTS_DIR.mkdir()
+    response = client.post("/run", files={"xlsx": ("math.xlsx", grouped_math_book())}, data={
+        "slots": 1, "rooms": 2, "extra": 0, "group": "G2",
+        "constraints_json": json.dumps({"수학": {"maxPerSlot": 1}}),
+        "section_totals_json": json.dumps({"수학": 1}),
+    })
+    status = completed_job(client, response.json()["job"])
+    assert status["summary"]["total_assigned"] == 40
+    assert status["summary"]["total_unassigned"] == 0
+    assert "constraints" not in status and "section_totals" not in status
+
+
+def test_browser_constraint_button_and_new_upload(page):
+    upload_book(page, workbook())
+    gear = page.locator("#subject-preview-body .constraint-btn")
+    gear.click()
+    assert page.locator("#run-submit").is_enabled()
+    page.locator("#max-per-slot").fill("0")
+    page.locator("#save-constraints").click()
+    gear.click()
+    assert page.locator("#max-per-slot").input_value() == "0"
+    page.locator("#close-modal").click()
+    assert not web.JOBS
+    upload_book(page, workbook())
+    gear.click()
+    assert page.locator("#max-per-slot").input_value() == ""
+    assert not web.JOBS
+
+
+@pytest.mark.parametrize("group, assigned", [("G1", 30), ("G2", 40)])
+def test_browser_group_constraints_stay_with_their_subject(client, page, group, assigned):
+    upload_book(page, grouped_math_book())
+    groups = page.locator("#group-select")
+    gear = page.locator("#subject-preview-body .constraint-btn")
+    groups.select_option("G1")
+    gear.click()
+    page.locator("#max-per-slot").fill("1")
+    page.locator("#save-constraints").click()
+    groups.select_option("G2")
+    gear.click()
+    assert page.locator("#max-per-slot").input_value() == ""
+    page.locator("#close-modal").click()
+    groups.select_option("G1")
+    gear.click()
+    assert page.locator("#max-per-slot").input_value() == "1"
+    page.locator("#close-modal").click()
+    groups.select_option(group)
+    page.locator('input[name="slots"]').fill("1")
+    page.locator('input[name="rooms"]').fill("2")
+    page.locator('input[name="extra"]').fill("0")
+    with page.expect_request("http://testserver/run") as request:
+        status = submit_book(page, client)
+    assert (b'"maxPerSlot"' in request.value.post_data_buffer) == (group == "G1")
+    assert status["summary"]["total_assigned"] == assigned
+    assert status["summary"]["total_unassigned"] == 40 - assigned
+    assert ("constraints" in status) == (group == "G1")
+
+
+def test_browser_distinguishes_unassigned_students_and_choices(client, page):
+    book = io.BytesIO()
+    pd.DataFrame([{"학번": 10101, "이름": "학생", "A": 1, "B": 1, "C": 1}]).to_excel(book, index=False)
+    upload_book(page, book.getvalue())
+    page.locator('input[name="slots"]').fill("1")
+    status = submit_book(page, client)
+    assert status["summary"]["students_with_unassigned"] == 1
+    assert status["summary"]["total_unassigned"] == 2
+    page.locator("#run-submit:enabled").wait_for(timeout=10000)
+    assert "미배정 1명 · 2건" in page.locator("#status-note").inner_text()
 
 
 def test_launch_failure_sets_error_and_schedules_cleanup(client, monkeypatch, tmp_path):
