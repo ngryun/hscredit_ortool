@@ -182,6 +182,27 @@ def test_invalid_csv_values_are_not_truncated_or_ignored(tmp_path, loader, row):
         loader(str(path))
 
 
+@pytest.mark.parametrize("subject", ["수학", "001", "NA"])
+def test_teacher_limit_preserves_literal_subject_names(tmp_path, subject):
+    limits = tmp_path / "constraints.csv"
+    limits.write_text(f"subject,max_sections_per_slot,max_total_sections\n{subject},1,\n", encoding="utf-8")
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=[subject]) for i in range(40)]
+    sections, assignments, _ = solve(
+        students=students, subjects_all=[subject], subject_constraints_csv=str(limits),
+    )
+    assert sections.subject.tolist() == [subject]
+    assert sections.num_sections.tolist() == [1]
+    assert assignments.status.value_counts().to_dict() == {"assigned": 30, "unassigned": 10}
+
+
+@pytest.mark.parametrize("subject", ["001", "NA", "nan"])
+def test_caps_and_fixed_sections_preserve_literal_subject_names(tmp_path, subject):
+    path = tmp_path / "settings.csv"
+    path.write_text(f"subject,cap,maxcap,total_sections\n{subject},22,24,2\n", encoding="utf-8")
+    assert solver.load_caps_override(str(path)) == {subject: solver.Caps(22, 24)}
+    assert solver.load_fixed_sections_csv(str(path)) == {subject: 2}
+
+
 def test_report_states_proven_unassigned_lower_bound():
     _, assignments, report = solve(rooms_per_slot=0)
     assert "Proven lower bound on unassigned: 1" in report
@@ -330,3 +351,185 @@ def test_lower_bound_is_reported_in_legacy_mode_too():
     _, assignments, report = solve(students=students, rooms_per_slot=1, use_lexicographic=True)
     assert (assignments.status == "unassigned").sum() == 40
     assert "Proven lower bound on unassigned: 40" in report
+
+
+def test_decompose_profile_assignments_random_multigraphs():
+    import random
+
+    rng = random.Random(42)
+    for _ in range(400):
+        num_students = rng.randint(1, 12)
+        num_subjects = rng.randint(1, 6)
+        slots_count = rng.randint(1, 6)
+        subjects = tuple(range(num_subjects))
+        # Generate a valid aggregate matrix by summing num_students random partial matchings
+        counts = {}
+        for _stu in range(num_students):
+            free_slots = list(range(slots_count))
+            rng.shuffle(free_slots)
+            chosen_subs = list(subjects)
+            rng.shuffle(chosen_subs)
+            k = rng.randint(0, min(num_subjects, slots_count))
+            for t, s in zip(chosen_subs[:k], free_slots[:k]):
+                counts[(t, s)] = counts.get((t, s), 0) + 1
+
+        decomposed = solver.decompose_profile_assignments(num_students, subjects, slots_count, counts)
+        assert len(decomposed) == num_students
+        reconstructed = {}
+        sizes = []
+        for mapping in decomposed:
+            # Each student has at most one subject per slot
+            assert len(set(mapping.values())) == len(mapping)
+            sizes.append(len(mapping))
+            for t, s in mapping.items():
+                assert t in subjects
+                assert 0 <= s < slots_count
+                reconstructed[(t, s)] = reconstructed.get((t, s), 0) + 1
+        assert reconstructed == counts
+        # Equitable coloring (de Werra): assigned counts differ by at most 1
+        assert max(sizes) - min(sizes) <= 1
+
+
+def test_slot_rules_allowed_and_forbidden_enforced(tmp_path):
+    rules = tmp_path / "slot_rules.csv"
+    rules.write_text(
+        "subject,allowed_slots,forbidden_slots\n"
+        "물리,A,\n"
+        "화학,,A\n",
+        encoding="utf-8",
+    )
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["물리", "화학"]) for i in range(25)]
+    sections, assignments, report = solve(
+        students=students, subjects_all=["물리", "화학"], slots_g=3, rooms_per_slot=2,
+        slot_rules_csv=str(rules),
+    )
+    assert set(assignments.status) == {"assigned"}
+    assert set(sections.loc[sections.subject == "물리", "slot"]) == {"A"}
+    assert "A" not in set(sections.loc[sections.subject == "화학", "slot"])
+    assert "Per-subject slot rules:" in report
+
+
+def test_slot_rules_reject_invalid_slot_label(tmp_path):
+    rules = tmp_path / "slot_rules.csv"
+    rules.write_text("subject,allowed_slots,forbidden_slots\nA,Z,\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="유효한 시간대"):
+        solve(slots_g=3, slot_rules_csv=str(rules))
+
+
+def test_slot_rules_tighten_lower_bound(tmp_path):
+    rules = tmp_path / "slot_rules.csv"
+    rules.write_text("subject,allowed_slots,forbidden_slots\nA,A,\n", encoding="utf-8")
+    limits = tmp_path / "constraints.csv"
+    limits.write_text("subject,max_sections_per_slot,max_total_sections\nA,1,\n", encoding="utf-8")
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["A"]) for i in range(50)]
+    _, assignments, report = solve(
+        students=students, subjects_all=["A"], slots_g=3, rooms_per_slot=5,
+        slot_rules_csv=str(rules), subject_constraints_csv=str(limits),
+    )
+    assert (assignments.status == "unassigned").sum() == 20
+    assert "Proven lower bound on unassigned: 20" in report
+
+
+def test_shared_groups_limit_combined_sections(tmp_path):
+    import json
+
+    shared = tmp_path / "shared_groups.csv"
+    shared.write_text(
+        "group_name,subjects,max_sections_per_slot,max_total_sections\n"
+        f'물리 교사 1명,"{json.dumps(["물리Ⅰ", "물리Ⅱ"], ensure_ascii=False).replace(chr(34), chr(34) * 2)}",1,\n',
+        encoding="utf-8",
+    )
+    students = (
+        [dict(student_id=f"10{i:03d}", name=f"학생A{i}", choices=["물리Ⅰ"]) for i in range(25)]
+        + [dict(student_id=f"20{i:03d}", name=f"학생B{i}", choices=["물리Ⅱ"]) for i in range(25)]
+    )
+    sections, assignments, report = solve(
+        students=students, subjects_all=["물리Ⅰ", "물리Ⅱ"], slots_g=2, rooms_per_slot=3,
+        shared_groups_csv=str(shared),
+    )
+    assert set(assignments.status) == {"assigned"}
+    for _, grp in sections.groupby("slot"):
+        assert int(grp["num_sections"].sum()) <= 1
+    assert "Shared teacher / room group constraints:" in report
+
+
+def test_caps_override_normalization_and_blank_rows(tmp_path):
+    caps = tmp_path / "caps.csv"
+    caps.write_text(
+        "subject,cap,maxcap\n"
+        ",10,12\n"
+        "  물리  학  ,10,12\n"
+        "없는과목,10,12\n",
+        encoding="utf-8",
+    )
+    students = [dict(student_id=str(i), name=f"학생{i}", choices=["물리 학"]) for i in range(24)]
+    sections, assignments, report = solve(
+        students=students, subjects_all=["물리 학"], slots_g=2, rooms_per_slot=3,
+        caps_override_csv=str(caps),
+    )
+    assert set(assignments.status) == {"assigned"}
+    assert sections["num_sections"].sum() >= 2
+    assert "Cap-override subjects without match:" in report
+    assert "없는과목" in report
+
+
+def test_fair_unassigned_spreads_misses_across_students():
+    # Two profiles of 1 student each: u0 wants {A, B, C}, u1 wants {A, B, D}.
+    # Only 2 slots with 2 rooms each, cap=1, maxcap=1 -> total 6 choices, 4 seats max (2 unassigned).
+    # Without fairness, one student can lose 2 subjects; with fairness, each loses exactly 1.
+    students = [
+        {"student_id": "1", "name": "학생1", "choices": ["A", "B", "C"]},
+        {"student_id": "2", "name": "학생2", "choices": ["A", "B", "D"]},
+    ]
+    _, assignments, report = solve(
+        students=students, subjects_all=["A", "B", "C", "D"],
+        slots_g=2, rooms_per_slot=2, default_cap=1, default_maxcap=1,
+        fair_unassigned=True,
+    )
+    assert (assignments.status == "unassigned").sum() == 2
+    misses_per_student = assignments[assignments.status == "unassigned"].groupby("student_id").size()
+    assert misses_per_student.max() == 1
+    assert "fair_unassigned=ON" in report
+
+
+def test_lexicographic_mode_balances_class_sizes(tmp_path):
+    setup = two_subject_setup(tmp_path)
+    _, assignments, _ = solve(**setup, use_lexicographic=True)
+    assert class_sizes(assignments).tolist() == [20, 20, 20, 20]
+
+
+def test_large_school_profile_aggregation_solves_cleanly():
+    import random
+
+    rng = random.Random(7)
+    subjects = [f"과목{i:02d}" for i in range(1, 17)]
+    # Realistic clustered Korean high school choice tracks
+    tracks = [
+        ["과목01", "과목02", "과목03", "과목04"],
+        ["과목01", "과목02", "과목05", "과목06"],
+        ["과목03", "과목04", "과목07", "과목08"],
+        ["과목05", "과목06", "과목09", "과목10"],
+        ["과목07", "과목08", "과목11", "과목12"],
+        ["과목09", "과목10", "과목13", "과목14"],
+        ["과목11", "과목12", "과목15", "과목16"],
+        ["과목01", "과목05", "과목09", "과목13"],
+        ["과목02", "과목06", "과목10", "과목14"],
+        ["과목03", "과목07", "과목11", "과목15"],
+    ]
+    students = []
+    for i in range(300):
+        base = list(tracks[i % len(tracks)])
+        if i % 5 == 0:
+            base[3] = rng.choice([s for s in subjects if s not in base[:3]])
+        students.append({"student_id": f"2{(i // 30) + 1:02d}{(i % 30) + 1:02d}", "name": f"학생{i}", "choices": base})
+
+    sections, assignments, report = solve(
+        students=students, subjects_all=subjects,
+        slots_g=4, rooms_per_slot=14, extra_rooms_per_slot=1,
+        default_cap=28, default_maxcap=30, time_limit_s=5, balance_time_s=2, num_workers=2,
+    )
+    assert (assignments.status == "unassigned").sum() == 0
+    assigned = assignments[assignments.status == "assigned"]
+    assert not assigned.duplicated(["student_id", "slot"]).any()
+    assert not assigned.duplicated(["student_id", "subject"]).any()
+    assert "unique choice profiles:" in report

@@ -4,6 +4,7 @@ import json
 import time
 from pathlib import Path
 
+import openpyxl
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -294,6 +295,89 @@ def test_real_web_optimizer_and_export(client, monkeypatch):
     assert len(list(web.REPORTS_DIR.glob("*.txt"))) == 1
 
 
+@pytest.mark.parametrize("groups, subjects", [
+    (["과학/예술"], ["과학/실험"]),
+    (["과학/예술", "인문,사회"], ["과학/실험", "역사"]),
+])
+def test_group_names_with_separators_reach_solver(client, monkeypatch, groups, subjects):
+    monkeypatch.setattr(web, "SOLVER_WORKERS", 1)
+    web.REPORTS_DIR.mkdir()
+    book = io.BytesIO()
+    pd.DataFrame([
+        [None] * 7,
+        [None] * 4 + ["1학기", None, None],
+        [None] * 4 + ["과학/예술", "인문,사회", "기타"],
+        [None] * 4 + ["과학/실험", "역사", "영어"],
+        [None] * 7,
+        [10101, None, None, "학생", 1, 1, 1],
+    ]).to_excel(book, index=False, header=False)
+    files = {"xlsx": ("groups.xlsx", book.getvalue())}
+    assert set(groups) <= set(client.post("/inspect", files=files).json()["groups"])
+    response = client.post("/run", files=files, data={"group": groups})
+    assert response.status_code == 200, response.text
+    status = completed_job(client, response.json()["job"])
+    assert status["summary"]["total_assigned"] == len(subjects)
+    assert set(status["pivot"]["row_meta"]) == set(subjects)
+
+
+def test_unassigned_lookup_with_slash(client, monkeypatch):
+    monkeypatch.setattr(web, "SOLVER_WORKERS", 1)
+    web.REPORTS_DIR.mkdir()
+    book = io.BytesIO()
+    pd.DataFrame([{"학번": "00101", "이름": "학생", "과학/실험": 1, "영어": 1}]).to_excel(book, index=False)
+    response = client.post("/run", files={"xlsx": ("choices.xlsx", book.getvalue())},
+                           data={"section_totals_json": json.dumps({"과학/실험": 0})})
+    job = response.json()["job"]
+    status = completed_job(client, job)
+    assert status["summary"]["total_unassigned"] == 1
+    assert client.get(status["assignments"]).status_code == 200
+    result = client.get(f"/jobs/{job}/unassigned/과학%2F실험")
+    assert result.status_code == 200
+    assert result.json()["subject"] == "과학/실험"
+    assert [student["student_id"] for student in result.json()["students"]] == ["00101"]
+    query = client.get(f"/jobs/{job}/unassigned", params={"subject": "과학/실험"})
+    assert query.json() == result.json()
+
+
+def test_browser_opens_unassigned_list_for_slash_subject(client, page):
+    book = io.BytesIO()
+    pd.DataFrame([
+        [None] * 6,
+        [None] * 4 + ["1학기", None],
+        [None] * 4 + ["과학/예술", "기타"],
+        [None] * 4 + ["과학/실험", "영어"],
+        [None] * 6,
+        [10101, None, None, "학생", 1, 1],
+    ]).to_excel(book, header=False, index=False)
+    upload_book(page, book.getvalue())
+    page.locator("#group-select").select_option("과학/예술")
+    page.locator(".section-input").fill("0")
+    status = submit_book(page, client)
+    assert status["summary"]["total_unassigned"] == 1
+    assert status["summary"]["total_assigned"] == 0
+    page.locator(".unassigned-btn").click(timeout=10000)
+    assert "10101" in page.locator("#unassigned-content tbody").inner_text()
+    assert "과학/실험" in page.locator("#unassigned-title").inner_text()
+
+
+def test_empty_choices_export_has_headers(client, monkeypatch):
+    monkeypatch.setattr(web, "SOLVER_WORKERS", 1)
+    web.REPORTS_DIR.mkdir()
+    book = io.BytesIO()
+    pd.DataFrame([{"학번": 10101, "이름": "학생", "영어": 0}]).to_excel(book, index=False)
+    job = client.post("/run", files={"xlsx": ("empty.xlsx", book.getvalue())}).json()["job"]
+    status = completed_job(client, job)
+    assert status["summary"]["total_assigned"] == status["summary"]["total_unassigned"] == 0
+    assert client.get(status["assignments"]).status_code == 200
+    export = client.post(f"/jobs/{job}/export", json={})
+    assert export.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(export.content))
+    ws = wb["배정결과"]
+    assert [ws["A1"].value, ws["B1"].value] == ["학번", "이름"]
+    assert ws.max_row == 2 and ws.max_column == 2
+    wb.close()
+
+
 def test_archived_report_available_after_job_expiry(client):
     job = "00000000-0000-4000-8000-000000000001"
     web.REPORTS_DIR.mkdir()
@@ -408,3 +492,92 @@ def test_leftover_job_folders_expire_after_restart(tmp_path, monkeypatch):
         assert recent.exists()
         assert (tmp_path / "reports" / "input.xlsx").exists()
         assert (tmp_path / "notes" / "input.xlsx").exists()
+
+
+def test_offline_static_assets_have_no_external_cdn(client):
+    html = client.get("/")
+    assert html.status_code == 200
+    assert "cdn.tailwindcss.com" not in html.text
+    assert "img.shields.io" not in html.text
+    assert "/static/app.css" in html.text
+    assert "/static/app.js" in html.text
+    assert client.get("/static/app.css").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
+    cfg = client.get("/config")
+    assert cfg.status_code == 200
+    assert "default_time_limit" in cfg.json()
+
+
+def test_new_constraint_settings_validation_and_solve(client, monkeypatch):
+    monkeypatch.setattr(web, "SOLVER_WORKERS", 1)
+    monkeypatch.setattr(web, "SOLVER_TIME_LIMIT", 10)
+    web.REPORTS_DIR.mkdir()
+    book = io.BytesIO()
+    pd.DataFrame([
+        {"학번": 10100 + i, "이름": f"학생{i}", "물리": 1, "화학": 1}
+        for i in range(1, 21)
+    ]).to_excel(book, index=False)
+
+    # Invalid slot label rejected before queuing
+    bad = client.post("/run", files={"xlsx": ("in.xlsx", book.getvalue())}, data={
+        "slots": "2",
+        "slot_rules_json": json.dumps({"물리": {"allowedSlots": ["Z"]}}),
+    })
+    assert bad.status_code == 422
+
+    # Valid caps + slot rules + shared group + fair_unassigned + custom time_limit
+    ok = client.post("/run", files={"xlsx": ("in.xlsx", book.getvalue())}, data={
+        "slots": "2", "rooms": "2", "extra": "0", "cap": "28", "maxcap": "30",
+        "time_limit": "5", "balance_time": "2", "fair_unassigned": "true",
+        "caps_json": json.dumps({"물리": {"cap": 20, "maxcap": 22}}),
+        "slot_rules_json": json.dumps({"물리": {"allowedSlots": ["A"]}, "화학": {"forbiddenSlots": ["A"]}}),
+        "shared_groups_json": json.dumps([{"name": "과학교사", "subjects": ["물리", "화학"], "maxPerSlot": 1}]),
+    })
+    assert ok.status_code == 200, ok.text
+    job = ok.json()["job"]
+    status = completed_job(client, job)
+    assert status["summary"]["total_assigned"] == 40
+    assert status["summary"]["total_unassigned"] == 0
+    assert "caps" in status and "slot_rules" in status and "shared_groups" in status
+    # Original upload must already be deleted right after solving, before any download
+    assert not (web.JOBS[job]["dir"] / "input.xlsx").exists()
+
+
+def test_cancel_pending_job_removes_files(client, tmp_path):
+    # Hold the semaphore so the submitted job stays PENDING
+    job_dir = tmp_path / "pending-job"
+    job_dir.mkdir()
+    (job_dir / "input.xlsx").write_bytes(b"secret")
+    web.JOBS["pending-job"] = {"status": "PENDING", "dir": job_dir, "error": None}
+    resp = client.post("/jobs/pending-job/cancel")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "CANCELLED"
+    assert client.get("/jobs/pending-job").json()["status"] == "CANCELLED"
+
+
+def test_job_status_exposes_downloads_even_without_summary(client, tmp_path):
+    out = tmp_path / "job" / "out"
+    out.mkdir(parents=True)
+    web.JOBS["job"] = {"status": "DONE", "dir": tmp_path / "job", "error": None}
+    status = client.get("/jobs/job").json()
+    assert status["sections"] == "/download/job/sections_plan.csv"
+    assert status["assignments"] == "/download/job/assignments.csv"
+    assert status["filled_template"] == "/download/job/filled_template.xlsx"
+
+
+def test_browser_pivot_constraint_update_and_new_upload_clears_old_result(client, page):
+    upload_book(page, workbook())
+    status = submit_book(page, client)
+    assert status["summary"]["total_assigned"] == 2
+    page.locator("#pivot-table tbody tr").first.wait_for(timeout=10000)
+
+    # Clicking gear inside pivot table and saving should immediately update pivot's rule indicator
+    page.locator("#pivot-table .constraint-btn").first.click()
+    page.locator("#max-per-slot").fill("1")
+    page.locator("#save-constraints").click()
+    assert page.locator("#pivot-table .rule-dot").count() == 1
+
+    # Uploading a fresh file clears previous pivot table and downloads
+    upload_book(page, workbook())
+    assert page.locator("#pivot-wrap").is_hidden()
+    assert page.locator("#downloads").is_hidden()

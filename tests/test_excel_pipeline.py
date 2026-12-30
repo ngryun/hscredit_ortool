@@ -120,6 +120,26 @@ def test_filled_template_uses_solver_sheet_ids_and_subject_keys(tmp_path):
     wb.close()
 
 
+def test_export_highlights_only_unassigned_choices(tmp_path):
+    assignments = write_assignments(tmp_path, [
+        ['00101', '가', '과학/실험', '', '', 'unassigned'],
+        ['00101', '가', '영어', 'A', '영어_A_1', 'assigned'],
+        ['00102', '나', '영어', 'A', '영어_A_1', 'assigned'],
+    ])
+    output = tmp_path / 'export.xlsx'
+    web.build_export_xlsx(assignments, output, subject_order=['영어', '과학/실험'])
+    wb = openpyxl.load_workbook(output)
+    ws = wb.active
+    assert [ws['C3'].value, ws['D3'].value] == ['A', 1]
+    assert ws['E3'].value == '미배정'
+    assert ws['E3'].fill.patternType == 'solid'
+    assert ws['E3'].fill.fgColor.rgb.endswith('FEE2E2')
+    for key in ('E4', 'F4'):
+        assert ws[key].value is None
+        assert ws[key].fill.patternType is None
+    wb.close()
+
+
 def test_export_does_not_merge_leading_zero_ids(tmp_path):
     assignments = write_assignments(tmp_path, [
         ['00101', 'NA', 'A', 'A', 'A_A_1', 'assigned'],
@@ -170,6 +190,44 @@ def test_header_only_workbook_has_zero_students(tmp_path):
     result = preview(path).json()
     assert result['headcount'] == 0
     assert [s['count'] for s in result['subjects']] == [0, 0]
+
+
+def test_four_digit_student_ids_estimate_class_count(tmp_path):
+    from student_workbook import read_student_workbook
+
+    path = save_workbook(tmp_path, [
+        ['학번', '이름', '수학'],
+        ['1101', '학생1', 1],
+        ['1102', '학생2', 1],
+        ['1201', '학생3', 1],
+        ['1301', '학생4', 1],
+    ])
+    parsed = read_student_workbook(path)
+    assert parsed.preview()['class_count'] == 3
+
+
+def test_ragged_rows_in_workbook_do_not_crash(tmp_path, monkeypatch):
+    import student_workbook as sw
+
+    class _FakeSheet:
+        def iter_rows(self, values_only=True):
+            # Ragged rows: row 0 has 1 cell, row 1 & 2 shorter than row 3, data row shorter than header
+            yield ('제목',)
+            yield (None, None, None, None, '1학기')
+            yield (None, None, None, None, 'G1')
+            yield (None, None, None, None, '수학', '영어', '과학')
+            yield (None, None, None, None, 'U1', 'U2', 'U3')
+            yield (10101, None, None, '가학생', 1)
+
+    class _FakeWB:
+        worksheets = [_FakeSheet()]
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sw.openpyxl, 'load_workbook', lambda *a, **kw: _FakeWB())
+    parsed = sw.read_student_workbook(io.BytesIO(b'fake'))
+    assert parsed.subjects == ['수학', '영어', '과학']
+    assert parsed.students == [{'student_id': '10101', 'name': '가학생', 'choices': ['수학']}]
 
 
 def test_unknown_group_is_reported(tmp_path):

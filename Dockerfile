@@ -9,6 +9,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY app.py optimize_student_sections.py solver_config.py student_workbook.py ./
 COPY asset/ asset/
+COPY static/ static/
 
 # Create data directory
 RUN mkdir -p data/reports

@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>고교학점제 이동반 편성 프로그램</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="page-header">
+      <div>
+        <h1>고교학점제 이동반 편성 프로그램</h1>
+        <p>OR-Tools CP-SAT 기반 미배정 최소화 · 분반 인원 균형 모델</p>
+      </div>
+      <div class="header-actions">
+        <button id="export-settings-btn" type="button" class="btn btn-outline btn-sm" title="현재 설정과 과목별 제약을 JSON 파일로 저장 (학생 개인정보 미포함)">설정 저장</button>
+        <button id="import-settings-btn" type="button" class="btn btn-outline btn-sm" title="저장해 둔 설정 JSON 파일 불러오기">설정 불러오기</button>
+        <input id="import-settings-input" type="file" accept=".json,application/json" class="hidden" />
+      </div>
+    </header>
+
+    <section class="card">
+      <form id="run-form" enctype="multipart/form-data">
+        <div class="field-group">
+          <label class="field-label" for="xlsx-input">고교학점제 신규 수강신청 프로그램의 수강신청-신청결과-템플릿다운로드 양식(.xlsx) 업로드</label>
+          <input id="xlsx-input" class="file-input" type="file" name="xlsx" accept=".xlsx" required />
+        </div>
+
+        <div id="group-row" class="field-group hidden">
+          <label class="field-label" for="group-select">선택그룹 (여러 개 선택 가능)</label>
+          <select id="group-select" name="group" multiple size="4" class="select"></select>
+          <p class="field-help">여러 그룹을 포함하려면 Ctrl/Command 또는 Shift 키를 사용해 선택하세요. 아무 것도 선택하지 않으면 모든 그룹이 포함됩니다.</p>
+        </div>
+
+        <div id="inspect-wrap" class="field-group hidden">
+          <div class="callout-warn" id="inspect-body"></div>
+        </div>
+
+        <div id="subject-preview-wrap" class="subcard hidden">
+          <div class="subcard-header">
+            <div>
+              <div class="subcard-title">과목별 개설 반 수 및 세부 제약</div>
+              <p class="subcard-desc">기본값은 자동입니다. 반 수를 고정할 과목만 숫자를 입력하고, 톱니바퀴(⚙)에서 교사 수·개별 정원·허용/금지 시간대를 설정하세요.</p>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button id="apply-section-recommend" type="button" class="btn btn-outline-sage btn-sm">추천값으로 고정</button>
+              <button id="release-all-sections" type="button" class="btn btn-outline btn-sm">모두 자동</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="text-left">과목</th>
+                  <th class="text-right">선택인원</th>
+                  <th class="text-right">권장 반 수</th>
+                  <th class="text-left">개설 반 수</th>
+                  <th class="text-right">평균 학생 수</th>
+                </tr>
+              </thead>
+              <tbody id="subject-preview-body"></tbody>
+            </table>
+          </div>
+          <div class="subcard-footer">
+            자동 편성 시 평균 학생 수는 권장 반 수 기준 예상치입니다. 입력한 숫자를 지우면 자동으로 돌아갑니다.
+          </div>
+        </div>
+
+        <!-- 교사 겸임 / 특별실 공유 제약 -->
+        <details id="shared-groups-panel" class="panel hidden">
+          <summary>
+            <span>교사 겸임 · 특별실 공유 제약 <span id="shared-groups-badge" class="badge badge-stone">0개</span></span>
+          </summary>
+          <div class="panel-body">
+            <p class="field-help" style="margin-top:0; margin-bottom:10px;">
+              한 교사가 여러 과목(예: 물리학Ⅰ·물리학Ⅱ)을 함께 맡거나, 여러 과목이 특별실(과학실·컴퓨터실 등)을 공유할 때 동시간대 합산 반 수를 제한합니다.
+            </p>
+            <div class="grid-3" style="margin-bottom:10px;">
+              <div>
+                <label class="field-label" for="sg-name">그룹 이름</label>
+                <input id="sg-name" class="input" type="text" placeholder="예: 물리 교사 1명 / 과학실" />
+              </div>
+              <div>
+                <label class="field-label" for="sg-max-per-slot">동시간대 최대 반 수</label>
+                <input id="sg-max-per-slot" class="input" type="number" min="0" placeholder="예: 1" />
+              </div>
+              <div>
+                <label class="field-label" for="sg-max-total">전체 최대 반 수 (선택)</label>
+                <input id="sg-max-total" class="input" type="number" min="0" placeholder="제한 없음" />
+              </div>
+            </div>
+            <div class="field-group" style="margin-bottom:10px;">
+              <label class="field-label">묶을 과목 선택</label>
+              <div id="sg-subject-choices" class="checkbox-grid"></div>
+            </div>
+            <button id="add-shared-group-btn" type="button" class="btn btn-outline-sage btn-sm">공유 제약 추가</button>
+            <div id="shared-group-list" class="shared-group-list"></div>
+          </div>
+        </details>
+
+        <div class="grid-3">
+          <div>
+            <label class="field-label" for="input-slots">선택수 (시간대 수)</label>
+            <input id="input-slots" class="input" type="number" name="slots" min="1" max="26" value="4" />
+          </div>
+          <div>
+            <label class="field-label" for="input-rooms">섹션당 교실수</label>
+            <input id="input-rooms" class="input" type="number" name="rooms" min="0" value="7" />
+          </div>
+          <div>
+            <label class="field-label" for="input-extra">섹션당 추가가능교실수</label>
+            <input id="input-extra" class="input" type="number" name="extra" min="0" value="1" />
+          </div>
+          <div>
+            <label class="field-label" for="input-cap">교실정원</label>
+            <input id="input-cap" class="input" type="number" name="cap" min="1" value="28" />
+          </div>
+          <div>
+            <label class="field-label" for="input-maxcap">교실최대정원</label>
+            <input id="input-maxcap" class="input" type="number" name="maxcap" min="1" value="30" />
+          </div>
+          <div>
+            <label class="field-label" for="input-extra-total">전체 섹션에서 추가가능한 교실수</label>
+            <input id="input-extra-total" class="input" type="number" name="extra_total" min="0" placeholder="무제한이면 비워두기" />
+          </div>
+        </div>
+
+        <!-- 고급 실행 옵션 -->
+        <details id="advanced-options" class="panel" style="margin-top:16px; margin-bottom:0;">
+          <summary>
+            <span>고급 실행 옵션 (시간 제한 · 균형 조정 · 미배정 쏠림 완화)</span>
+          </summary>
+          <div class="panel-body">
+            <div class="grid-3">
+              <div>
+                <label class="field-label" for="opt-time-limit">최적화 시간 제한 (초)</label>
+                <input id="opt-time-limit" class="input" type="number" name="time_limit" min="1" step="1" placeholder="서버 기본값" />
+                <p class="field-help" id="opt-time-limit-help">빠른 테스트는 15~30초, 본 편성은 기본값 권장</p>
+              </div>
+              <div>
+                <label class="field-label" for="opt-balance-time">분반 균형 조정 시간 (초)</label>
+                <input id="opt-balance-time" class="input" type="number" name="balance_time" min="0" step="1" placeholder="서버 기본값" />
+                <p class="field-help">0을 입력하면 균형 조정을 생략합니다.</p>
+              </div>
+              <div style="display:flex; flex-direction:column; justify-content:center;">
+                <label class="check-chip" style="width:fit-content; padding:8px 12px;">
+                  <input id="opt-fair-unassigned" type="checkbox" name="fair_unassigned" value="true" />
+                  <span>미배정 학생 쏠림 완화</span>
+                </label>
+                <p class="field-help">총 미배정 건수를 최소화한 뒤, 한 학생에게 2건 이상 미배정이 몰리지 않도록 우선 분산합니다.</p>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <div class="actions-row">
+          <button id="run-submit" type="submit" class="btn btn-primary">실행</button>
+          <button id="cancel-job-btn" type="button" class="btn btn-danger hidden">작업 중단</button>
+          <a class="link-muted" href="/docs">API 문서 보기</a>
+        </div>
+      </form>
+    </section>
+
+    <section class="card">
+      <div class="section-header">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <h2 class="section-title">상태 &amp; 결과</h2>
+          <span id="status-badge" class="badge badge-sage hidden">PENDING</span>
+        </div>
+        <button id="rerun-btn" type="button" class="btn btn-outline-sage btn-sm hidden">현재 조건으로 재실행</button>
+      </div>
+      <div id="status-note" class="status-note">실행하면 여기에서 진행상황과 다운로드 링크가 표시됩니다.</div>
+      <div id="job-info" class="job-info hidden"></div>
+
+      <div id="progress-wrap" class="progress-wrap hidden">
+        <div class="progress-track">
+          <div id="progress-bar" class="progress-bar"></div>
+        </div>
+      </div>
+
+      <div id="mascot" class="mascot-wrap hidden">
+        <video id="mascot-video" src="/asset/beori2.mp4" autoplay loop muted playsinline class="mascot-media"></video>
+        <img id="mascot-done" src="/asset/beori2_done.png" onerror="this.onerror=null; this.src='/asset/beori_done2.png';" alt="done" class="mascot-media hidden" />
+      </div>
+
+      <div id="summary-cards" class="summary-grid hidden"></div>
+      <div id="summary-callout" class="callout-warn hidden"></div>
+
+      <div id="downloads" class="downloads-bar hidden"></div>
+      <div id="pivot-wrap" class="pivot-wrap hidden">
+        <table id="pivot-table" class="data-table"></table>
+      </div>
+
+      <pre id="error-box" class="error-box hidden"></pre>
+    </section>
+
+    <footer class="page-footer">
+      <div class="footer-row">
+        <div>
+          <div style="font-weight:600; color:var(--stone-700);">고교학점제 이동반 편성 프로그램</div>
+          <div>개발: <a href="https://namgungyeon.tistory.com/138" target="_blank" rel="noopener noreferrer">남궁연</a> (설악고등학교 교사)</div>
+        </div>
+        <a class="cc-badge" href="https://creativecommons.org/licenses/by-nc/4.0/" target="_blank" rel="noopener noreferrer" title="CC BY-NC 4.0 License">
+          <span class="cc-badge-left">License</span>
+          <span class="cc-badge-right">CC BY-NC 4.0</span>
+        </a>
+      </div>
+      <p style="margin:8px 0 0; font-size:0.7rem; color:var(--stone-400);">이 프로그램은 교육 및 연구 목적으로 자유롭게 사용 가능합니다. 상업적 이용은 불가합니다.</p>
+    </footer>
+  </div>
+
+  <!-- Unassigned Detail Modal -->
+  <div id="unassigned-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div>
+          <h3 id="unassigned-title" class="modal-title">미배정 학생</h3>
+          <p id="unassigned-count" class="field-help" style="margin-top:2px;"></p>
+        </div>
+        <button id="close-unassigned" type="button" class="icon-btn" aria-label="닫기">
+          <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+      <div id="unassigned-content" class="unassigned-scroll">
+        <div class="status-note">데이터를 불러오는 중...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Subject Constraint Settings Modal -->
+  <div id="constraint-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-subject-title" class="modal-title">과목 제약 조건 설정</h3>
+        <button id="close-modal" type="button" class="icon-btn" aria-label="닫기">
+          <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body-stack">
+        <div class="grid-2">
+          <div>
+            <label class="field-label" for="max-per-slot">동시간에 수업 가능한 교사 수</label>
+            <input id="max-per-slot" class="input" type="number" min="0" placeholder="제한 없음" />
+            <p class="field-help">한 시간대에 개설할 수 있는 최대 반 수</p>
+          </div>
+          <div>
+            <label class="field-label" for="max-total-sections">과목 최대 총 반 수</label>
+            <input id="max-total-sections" class="input" type="number" min="0" placeholder="제한 없음" />
+            <p class="field-help">전체 시간대 합산 개설 반 수 상한</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div>
+            <label class="field-label" for="subj-cap">개별 교실 정원</label>
+            <input id="subj-cap" class="input" type="number" min="1" placeholder="전체 기본값 사용" />
+            <p class="field-help">실험·실습 등 별도 정원 지정</p>
+          </div>
+          <div>
+            <label class="field-label" for="subj-maxcap">개별 최대 정원</label>
+            <input id="subj-maxcap" class="input" type="number" min="1" placeholder="전체 기본값 사용" />
+            <p class="field-help">개별 정원 이상 입력</p>
+          </div>
+        </div>
+
+        <div>
+          <label class="field-label">허용 시간대 (선택 시 해당 시간대에만 개설)</label>
+          <div id="modal-allowed-slots" class="slot-chip-row"></div>
+          <p class="field-help">아무 것도 선택하지 않으면 모든 시간대에 개설 가능합니다.</p>
+        </div>
+
+        <div>
+          <label class="field-label">금지 시간대 (선택 시 해당 시간대 개설 불가)</label>
+          <div id="modal-forbidden-slots" class="slot-chip-row"></div>
+          <p class="field-help">외부강사·순회교사 불가 시간대 등을 지정하세요.</p>
+        </div>
+
+        <div id="modal-validation-error" class="field-help hidden" style="color:var(--rose-600); font-weight:500;"></div>
+
+        <div class="modal-footer">
+          <button id="clear-constraints" type="button" class="btn btn-ghost">제약 해제</button>
+          <button id="save-constraints" type="button" class="btn btn-primary">저장</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

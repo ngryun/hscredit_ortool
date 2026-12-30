@@ -88,12 +88,22 @@ pytest -v tests/
 
 ### Core Optimization Model (`optimize_student_sections.py`)
 
-**Decision Variables**:
+**Decision Variables** (aggregated by unique student choice profile `p` of count `c_p` to eliminate student symmetry):
 - `n[t,s]` (integer): Number of sections for subject `t` in slot `s`
-- `a[u,t,s]` (0/1): Whether student `u` takes subject `t` in slot `s`
-- `uMiss[u,t]` (0/1): Whether student `u` is unassigned for chosen subject `t`
+- `x[p,t,s]` (integer in `[0, c_p]`): Number of students in profile `p` assigned to subject `t` in slot `s`
+- `pMiss[p,t]` (integer in `[0, c_p]`): Number of students in profile `p` unassigned for chosen subject `t`
 - `over[t,s]` (integer): Excess enrollment beyond capacity for section (t,s), bounded by `(maxcap - cap) * n[t,s]`
 - `extra[s]` (integer): Extra sections beyond `rooms_per_slot`, bounded by `extra_rooms_per_slot`
+- `excess_miss[p]` (optional, when `--fair-unassigned`): Excess unassigned choices above `max(1, |C_p| - S)` per student in profile `p`
+
+After solving, `decompose_profile_assignments()` recovers individual student schedules with zero loss of optimality via König's bipartite edge-coloring and de Werra equitization (unassigned count differs by at most 1 among identical-profile students). Slots with identical per-subject upper-bound signatures also receive symmetry breaking (`extra[s1] >= extra[s2]` and `Σ_t n[t,s1] >= Σ_t n[t,s2]`).
+
+**Additional Constraints Supported**:
+- Per-subject capacity overrides (`--caps-csv` / `caps_json`)
+- Per-subject section limits (`--constraints-csv` / `constraints_json`: `max_sections_per_slot`, `max_total_sections`)
+- Fixed total sections (`--fixed-sections-csv` / `section_totals_json`)
+- Per-subject allowed/forbidden slots (`--slot-rules-csv` / `slot_rules_json`)
+- Shared teacher / special-room group caps (`--shared-groups-csv` / `shared_groups_json`)
 
 **Objective Function**:
 ```
@@ -119,22 +129,24 @@ Where W1 >> W2 >= W3 to prioritize minimizing unassigned students, then overflow
 - `load_caps_override()`: Loads per-subject capacity overrides from CSV
 - `load_subject_constraints_override()`: Loads per-subject constraints (max sections per slot, max total sections)
 
-### Web Application (`app.py`)
+### Web Application (`app.py` + `static/`)
 
-**Architecture Pattern**: FastAPI async web server with background task processing and automatic file cleanup.
+**Architecture Pattern**: FastAPI async web server with offline-ready static UI (`static/index.html`, `static/app.css`, `static/app.js`, zero external CDN dependencies), background task processing, job cancellation, and automatic file cleanup.
 
 **Key Features**:
 - Concurrent execution limiting via `asyncio.Semaphore` (default: 1 concurrent optimization; more wait as PENDING, and `/run` returns 503 once `MAX_QUEUED_JOBS` are queued)
 - UUID-based work directories for isolation (`data/{uuid}/`)
-- Automatic file cleanup: downloaded files deleted immediately, work directories deleted after 1 hour. Folders left behind by a server that exited early are deleted on the next startup, once they are an hour old (`schedule_orphan_cleanup`)
+- Automatic file cleanup: `input.xlsx` deleted immediately after solver exit, downloaded files deleted immediately, cancelled jobs deleted immediately, work directories deleted after 1 hour. Folders left behind by a server that exited early are deleted on the next startup once an hour old (`schedule_orphan_cleanup`); server shutdown terminates active solver subprocesses cleanly
 - The assignments table is also cached in memory (`JOBS[job]["assignments"]`) so the `배정결과.xlsx` export still works after `assignments.csv` was downloaded and deleted
-- Uploads over `MAX_UPLOAD_MB` are rejected with 413 before the body is parsed
+- Uploads over `MAX_UPLOAD_MB` are rejected with 413 both via `Content-Length` middleware and streaming chunk reads (`read_upload_limited`)
 - Report archival: anonymized reports saved to `data/reports/` (not persistent on Cloud Run, where the filesystem is in-memory)
 
 **Important Routes**:
+- `GET /config`: Runtime solver defaults and limits
 - `POST /inspect`: Upload Excel file and get preview of subjects/enrollments
-- `POST /run`: Queue an optimization with the provided configuration (slots, rooms, constraints)
+- `POST /run`: Queue an optimization with provided configuration (including `caps_json`, `slot_rules_json`, `shared_groups_json`, `time_limit`, `balance_time`, `fair_unassigned`)
 - `GET /jobs/{job_id}`: Poll optimization progress and retrieve results
+- `POST /jobs/{job_id}/cancel`: Cancel a PENDING or RUNNING job immediately
 - `GET /jobs/{job_id}/unassigned/{subject}`: Unassigned students for one subject
 - `POST /jobs/{job_id}/export`: Build `배정결과.xlsx` in the row order shown in the UI
 - `GET /download/{job_id}/{filename}`: Download result files (triggers immediate deletion; only names in `DOWNLOADABLE`)
@@ -198,10 +210,10 @@ The `data/` directory is gitignored and contains potentially sensitive student i
 
 ### Optimization Performance
 
-- Default solver timeout: 60 seconds (configurable via `--time-limit`)
-- Parallel workers: 8 (configurable via `--workers`)
-- For large problem instances (>500 students, >30 subjects), consider increasing time limit
-- The default (unified) mode solves once with a weighted objective; hints are only used by the legacy `--use-lexicographic` mode to carry the phase-1 solution into phase 2
+- Default solver timeout: 240 seconds (configurable via `--time-limit` or `SOLVER_TIME_LIMIT`)
+- Parallel workers: 8 CLI default / auto-detected CPU count in web (`--workers` / `SOLVER_WORKERS`)
+- Student-profile aggregation + slot symmetry breaking sharply shrink the search tree while preserving exact optimality
+- The default (unified) mode solves once with a weighted objective, followed by optional class-size balancing (`--balance-time`, default 30s)
 
 ### Testing
 

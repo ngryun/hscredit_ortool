@@ -57,9 +57,13 @@ class StudentWorkbook:
 
     def preview(self):
         counts = Counter(choice for student in self.students for choice in student["choices"])
-        # Korean five-digit IDs: grade + two class digits + two student digits.
-        classes = {s["student_id"][:3] for s in self.students
-                   if len(s["student_id"]) == 5 and s["student_id"].isdigit()}
+        # Korean student IDs: 5-digit (grade + 2 class digits + 2 number digits)
+        # or 4-digit (grade + 1 class digit + 2 number digits).
+        classes = {
+            (s["student_id"][0], int(s["student_id"][1:-2]))
+            for s in self.students
+            if s["student_id"].isdigit() and len(s["student_id"]) in (4, 5)
+        }
         return {
             "groups": sorted({c.group for c in self.columns if c.group}),
             "semesters": sorted({c.semester for c in self.columns if c.semester}),
@@ -69,11 +73,27 @@ class StudentWorkbook:
         }
 
 
-def _group_filter(raw):
-    if raw is None:
-        return set()
-    tokens = re.split(r"[,|;/]", raw) if isinstance(raw, str) else raw
-    return {" ".join(cell_text(token).split()).lower() for token in tokens if cell_text(token)}
+def _cell_at(row, index):
+    return row[index] if index < len(row) else None
+
+
+def _group_key(value):
+    return " ".join(cell_text(value).split()).lower()
+
+
+def _group_filter(raw, known):
+    values = [raw] if isinstance(raw, str) else raw
+    selected = set()
+    for value in values:
+        key = _group_key(value)
+        if not key:
+            continue
+        # A literal workbook label takes precedence over legacy delimited lists.
+        if key in known:
+            selected.add(key)
+        else:
+            selected.update(part.strip() for part in re.split(r"[,|;/]", key) if part.strip())
+    return selected
 
 
 def read_student_workbook(source, target_group=None):
@@ -93,7 +113,7 @@ def read_student_workbook(source, target_group=None):
         "학번" in v or "이름" in v or v.lower() in {"id", "student_id", "name"}
         for v in first
     )
-    if not simple and (len(rows) < 5 or len(rows[0]) < 5):
+    if not simple and (len(rows) < 5 or len(rows[3]) < 5):
         raise ValueError("지원하지 않는 엑셀 양식입니다. 학번·이름 헤더 또는 학년별 수강신청 양식을 확인하세요.")
 
     subject_row, first_column, data_start = (0, 2, 1) if simple else (3, 4, 5)
@@ -102,9 +122,9 @@ def read_student_workbook(source, target_group=None):
     for index in range(first_column, len(rows[subject_row])):
         if not simple:
             # Carry merged headers across even an empty subject column.
-            semester = cell_text(rows[1][index]) or semester
-            group = cell_text(rows[2][index]) or group
-        base = " ".join(cell_text(rows[subject_row][index]).split())
+            semester = cell_text(_cell_at(rows[1], index)) or semester
+            group = cell_text(_cell_at(rows[2], index)) or group
+        base = " ".join(cell_text(_cell_at(rows[subject_row], index)).split())
         if not base:
             continue
         name = base
@@ -120,17 +140,19 @@ def read_student_workbook(source, target_group=None):
     if not columns:
         raise ValueError("엑셀 양식에 과목명이 없습니다.")
 
-    target_groups = _group_filter(target_group)
-    if target_groups and not simple:
-        known = {" ".join(c.group.split()).lower() for c in columns}
+    included = columns
+    if target_group and not simple:
+        known = {_group_key(c.group) for c in columns}
+        target_groups = _group_filter(target_group, known)
         if target_groups - known:
             raise ValueError("선택한 그룹을 엑셀에서 찾을 수 없습니다. 그룹 이름을 확인하세요.")
-    included = [c for c in columns if simple or not target_groups or " ".join(c.group.split()).lower() in target_groups]
+        if target_groups:
+            included = [c for c in columns if _group_key(c.group) in target_groups]
     students, student_rows, seen_ids = [], [], {}
     for row_index, row in enumerate(rows[data_start:], start=data_start + 1):
         if simple:
-            sid = normalize_student_id(row[0])
-            name = cell_text(row[1])
+            sid = normalize_student_id(_cell_at(row, 0))
+            name = cell_text(_cell_at(row, 1))
         else:
             sid = ""
             for value in reversed(row[:3]):
@@ -138,8 +160,8 @@ def read_student_workbook(source, target_group=None):
                 if candidate and candidate.strip('0'):
                     sid = candidate.zfill(5) if candidate.isdigit() else candidate
                     break
-            name = cell_text(row[3])
-        any_choice = any(is_selected(row[c.column - 1]) for c in columns)
+            name = cell_text(_cell_at(row, 3))
+        any_choice = any(is_selected(_cell_at(row, c.column - 1)) for c in columns)
         if not sid:
             if any_choice or name:
                 raise ValueError(f"{row_index}행: 학번이 없습니다. 학번을 입력해 주세요.")
@@ -147,7 +169,7 @@ def read_student_workbook(source, target_group=None):
         if sid in seen_ids:
             raise ValueError(f"{row_index}행: {seen_ids[sid]}행과 학번이 중복됩니다. 중복 행을 확인하세요.")
         seen_ids[sid] = row_index
-        choices = [c.name for c in included if is_selected(row[c.column - 1])]
+        choices = [c.name for c in included if is_selected(_cell_at(row, c.column - 1))]
         students.append({"student_id": sid, "name": name or sid, "choices": choices})
         student_rows.append(row_index)
     return StudentWorkbook(students, student_rows, included)

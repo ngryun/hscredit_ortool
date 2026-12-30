@@ -12,10 +12,11 @@ a = Analysis(
     pathex=[],
     binaries=ortools_binaries,
     datas=[
-        # HTML이 참조하는 마스코트 미디어만 번들 (학생 데이터 파일은 제외)
+        # HTML/CSS/JS 및 마스코트 미디어만 번들 (학생 데이터 파일은 제외)
         # app/optimize_student_sections 모듈은 import 추적으로 자동 포함됨
         ("asset/beori2.mp4", "asset"),
         ("asset/beori_done2.png", "asset"),
+        ("static", "static"),
     ] + ortools_datas,
     hiddenimports=[
         # uvicorn을 문자열 임포트 없이 객체로 구동하지만, 내부 의존성은 명시 필요

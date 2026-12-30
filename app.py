@@ -1,37 +1,66 @@
-# app.py  (Cloud Run 배포 버전)
-import asyncio, uuid, subprocess
+# app.py (Cloud Run 및 로컬 설치형 겸용 FastAPI 서버)
+import asyncio
 import csv
+import io
 import json
 import os
-import sys
 import shutil
+import sys
 import time
+import uuid
+import warnings
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from fastapi import FastAPI, UploadFile, Form, Request, BackgroundTasks
-from fastapi import Body
-from fastapi.responses import FileResponse, JSONResponse
+
+import pandas as pd
+from fastapi import BackgroundTasks, Body, FastAPI, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import UploadFile as FormUploadFile
-from solver_config import integer_setting, validate_solver_settings
-from student_workbook import read_student_workbook, read_assignments_csv, normalize_student_id
-import pandas as pd
-import io
-import warnings
+
+from solver_config import (
+    SLOT_LABELS,
+    integer_setting,
+    parse_slot_indices,
+    validate_balance_time,
+    validate_solver_settings,
+    validate_time_limit,
+)
+from student_workbook import normalize_student_id, read_assignments_csv, read_student_workbook
 
 # Silence harmless openpyxl default style warning for some workbooks
 warnings.filterwarnings(
     "ignore",
     category=UserWarning,
-    module=r"openpyxl\.styles\.stylesheet"
+    module=r"openpyxl\.styles\.stylesheet",
 )
+
+
+class UploadTooLargeError(ValueError):
+    """Raised when a streamed upload exceeds MAX_UPLOAD_BYTES."""
+
 
 @asynccontextmanager
 async def lifespan(_app):
     # 이전 실행이 남긴 작업 폴더(학생 파일)를 원래 만료 시각에 맞춰 삭제한다.
     schedule_orphan_cleanup()
-    yield
+    try:
+        yield
+    finally:
+        # 서버 종료 시 실행 중인 솔버 프로세스와 백그라운드 태스크를 깔끔하게 정리한다.
+        for info in list(JOBS.values()):
+            proc = info.get("_proc")
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+        tasks = list(BACKGROUND_TASKS)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class UploadSizeLimit:
@@ -65,24 +94,25 @@ if getattr(sys, "frozen", False):
 else:
     APP_DIR = RESOURCE_DIR = Path(__file__).resolve().parent
 
-BASE = APP_DIR / "data"; BASE.mkdir(exist_ok=True, parents=True)
-REPORTS_DIR = BASE / "reports"; REPORTS_DIR.mkdir(exist_ok=True, parents=True)
-# Serve static assets (mascot video)
+BASE = APP_DIR / "data"
+BASE.mkdir(exist_ok=True, parents=True)
+REPORTS_DIR = BASE / "reports"
+REPORTS_DIR.mkdir(exist_ok=True, parents=True)
+STATIC_DIR = RESOURCE_DIR / "static"
+
+# Serve static media (mascot video) and offline web UI assets
 app.mount("/asset", StaticFiles(directory=str(RESOURCE_DIR / "asset")), name="asset")
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-from fastapi.responses import HTMLResponse
-
-# Slot label order for pivot sorting (output uses uppercase).
-SLOT_LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 def build_unassigned_lookup(df_asg: pd.DataFrame):
-    """Return mapping: subject -> list of {{student_id, name, choices}} for unassigned students."""
+    """Return mapping: subject -> list of {student_id, name, choices} for unassigned students."""
     try:
         if df_asg is None or df_asg.empty:
             return {}
         df = df_asg.copy()
         df["student_id_norm"] = df.get("student_id", "").apply(normalize_student_id)
-        # Build full choice list per student
         choices_map = {}
         for sid, grp in df.groupby("student_id_norm"):
             choices = []
@@ -93,7 +123,6 @@ def build_unassigned_lookup(df_asg: pd.DataFrame):
                 slot_s = "" if pd.isna(slot_val) else str(slot_val).strip()
                 choices.append({"subject": subj, "status": status, "slot": slot_s})
             choices_map[sid] = choices
-        # Collect unassigned per subject
         ua_map = {}
         df_ua = df[df.get("status") == "unassigned"]
         for subj, grp in df_ua.groupby("subject"):
@@ -112,14 +141,14 @@ def build_unassigned_lookup(df_asg: pd.DataFrame):
     except Exception:
         return {}
 
-def build_pivot(assignments_csv: Path):
+
+def build_pivot(assignments_csv: Path, subject_caps: dict | None = None):
     try:
         if not assignments_csv.exists():
             return None
         df_all = read_assignments_csv(assignments_csv)
         if df_all.empty:
             return None
-        # Normalize slot labels for consistent display/sorting (support old lowercase outputs too).
         if "slot" in df_all.columns:
             df_all["slot"] = (
                 df_all["slot"]
@@ -127,9 +156,7 @@ def build_pivot(assignments_csv: Path):
                 .astype(str)
                 .map(lambda s: s.strip().upper())
             )
-        # Subject universe - preserve order from assignments.csv (first occurrence)
         subjects = df_all["subject"].astype(str).unique().tolist()
-        # Assigned data for section counts
         df_asg = df_all[df_all.get("status") == "assigned"].copy()
         if not df_asg.empty:
             parts = df_asg["section_label"].astype(str).str.rsplit("_", n=2, expand=True)
@@ -140,7 +167,7 @@ def build_pivot(assignments_csv: Path):
         else:
             ct_sec = pd.DataFrame()
             sec_cols = []
-        # Sort section columns by slot then number
+
         def sort_key(col: str):
             try:
                 slot, num = col.split("-", 1)
@@ -150,29 +177,33 @@ def build_pivot(assignments_csv: Path):
                 return (si, ni)
             except Exception:
                 return (999, 999)
+
         sec_cols_sorted = sorted(sec_cols, key=sort_key)
-        # Demand and unassigned counts
         demand = df_all.groupby("subject").size()
         unassigned = df_all[df_all.get("status") == "unassigned"].groupby("subject").size()
-        # Build table rows
         table = pd.DataFrame(index=subjects)
         for c in sec_cols_sorted:
             table[c] = ct_sec.get(c, pd.Series(0, index=ct_sec.index)).reindex(subjects, fill_value=0)
-        # Total = demand (assigned + unassigned)
         table["Total"] = demand.reindex(subjects, fill_value=0)
-        # Order columns: Total then sections, preserve original subject order
         ordered = ["Total"] + sec_cols_sorted
-        # Build JSON-friendly structure
         columns = ["Subject"] + ordered
         rows = []
         row_meta = {}
+        caps_lookup = subject_caps if isinstance(subject_caps, dict) else {}
         for subj in table.index.tolist():
             vals = [int(table.at[subj, c]) for c in ordered]
             rows.append([subj] + vals)
             ua = int(unassigned.get(subj, 0))
             assigned = int(vals[0] - ua) if vals else 0
-            row_meta[str(subj)] = {"unassigned": max(ua, 0), "assigned": max(assigned, 0)}
-        # Build group headers from section columns
+            meta = {"unassigned": max(ua, 0), "assigned": max(assigned, 0)}
+            cap_entry = caps_lookup.get(str(subj))
+            if isinstance(cap_entry, dict):
+                if cap_entry.get("cap") is not None:
+                    meta["cap"] = int(cap_entry["cap"])
+                if cap_entry.get("maxcap") is not None:
+                    meta["maxcap"] = int(cap_entry["maxcap"])
+            row_meta[str(subj)] = meta
+
         groups = []
         last_slot = None
         secs: list[int] = []
@@ -191,7 +222,7 @@ def build_pivot(assignments_csv: Path):
                 secs.append(n)
         if last_slot is not None:
             groups.append({"slot": last_slot, "sections": secs})
-        # Slot-level metadata: total opened sections per slot (from sections_plan if available)
+
         slot_meta = {}
         try:
             sp_path = assignments_csv.parent / "sections_plan.csv"
@@ -208,7 +239,6 @@ def build_pivot(assignments_csv: Path):
                 for sl, cnt in agg.items():
                     slot_meta[str(sl)] = {"sections_open": int(cnt)}
             else:
-                # Fallback: approximate by counting distinct (subject, slot, section_no) seen in assignments
                 seen = {}
                 for col in sec_cols_sorted:
                     try:
@@ -220,15 +250,25 @@ def build_pivot(assignments_csv: Path):
                     slot_meta[str(sl)] = {"sections_open": int(len(nums))}
         except Exception:
             pass
-        return {"columns": columns, "rows": rows, "groups": groups, "row_meta": row_meta, "slot_meta": slot_meta}
+        return {
+            "columns": columns,
+            "rows": rows,
+            "groups": groups,
+            "row_meta": row_meta,
+            "slot_meta": slot_meta,
+        }
     except Exception:
         return None
 
 
-def build_export_xlsx(assignments_csv: Path | pd.DataFrame, output_xlsx: Path, subject_order: list[str] | None = None) -> None:
+def build_export_xlsx(
+    assignments_csv: Path | pd.DataFrame,
+    output_xlsx: Path,
+    subject_order: list[str] | None = None,
+) -> None:
     """assignments_csv: assignments.csv 경로, 또는 이미 읽어 둔 같은 내용의 DataFrame."""
     import openpyxl
-    from openpyxl.styles import Alignment, Font
+    from openpyxl.styles import Alignment, Font, PatternFill
 
     if isinstance(assignments_csv, pd.DataFrame):
         df = assignments_csv.copy()
@@ -236,10 +276,7 @@ def build_export_xlsx(assignments_csv: Path | pd.DataFrame, output_xlsx: Path, s
         if not assignments_csv.exists():
             raise FileNotFoundError(str(assignments_csv))
         df = read_assignments_csv(assignments_csv)
-    if df.empty:
-        raise ValueError("assignments.csv is empty")
 
-    # Normalize for stable keys
     df["student_id_norm"] = df.get("student_id", "").apply(normalize_student_id)
     df["name_norm"] = df.get("name", "").fillna("").astype(str).map(lambda s: s.strip())
     df["subject_norm"] = df.get("subject", "").fillna("").astype(str).map(lambda s: s.strip())
@@ -247,7 +284,6 @@ def build_export_xlsx(assignments_csv: Path | pd.DataFrame, output_xlsx: Path, s
     df["slot_norm"] = df.get("slot", "").fillna("").astype(str).map(lambda s: s.strip().upper())
     df["section_label_norm"] = df.get("section_label", "").fillna("").astype(str).map(lambda s: s.strip())
 
-    # Student roster (id -> name)
     roster: dict[str, str] = {}
     for _, row in df.iterrows():
         sid = row["student_id_norm"]
@@ -259,9 +295,7 @@ def build_export_xlsx(assignments_csv: Path | pd.DataFrame, output_xlsx: Path, s
         elif not roster[sid] and name:
             roster[sid] = name
 
-    # Subject universe
     subjects_in_data = df["subject_norm"].tolist()
-    # Preserve first-seen order
     seen = set()
     subjects_first = []
     for s in subjects_in_data:
@@ -281,7 +315,6 @@ def build_export_xlsx(assignments_csv: Path | pd.DataFrame, output_xlsx: Path, s
         if s not in ordered:
             ordered.append(s)
 
-    # Assignment mapping: (sid, subject) -> (slot, division_no) or None when unassigned.
     asg_map: dict[tuple[str, str], tuple[str, int | None] | None] = {}
 
     def _parse_division(label: str) -> int | None:
@@ -309,7 +342,6 @@ def build_export_xlsx(assignments_csv: Path | pd.DataFrame, output_xlsx: Path, s
         else:
             asg_map[(sid, subj)] = None
 
-    # Sort students by numeric id when possible
     def sid_sort_key(sid: str):
         try:
             return (0, int(sid))
@@ -324,8 +356,8 @@ def build_export_xlsx(assignments_csv: Path | pd.DataFrame, output_xlsx: Path, s
 
     header_font = Font(bold=True)
     center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    unassigned_fill = PatternFill("solid", fgColor="FFFEE2E2")
 
-    # Two-row header: subject merged across 2 columns
     ws.cell(row=1, column=1, value="학번").font = header_font
     ws.cell(row=1, column=2, value="이름").font = header_font
     ws.merge_cells(start_row=1, start_column=1, end_row=2, end_column=1)
@@ -347,34 +379,34 @@ def build_export_xlsx(assignments_csv: Path | pd.DataFrame, output_xlsx: Path, s
         c2.alignment = center
         col += 2
 
-    # Freeze headers and id/name columns
     ws.freeze_panes = "C3"
 
-    # Set widths
     ws.column_dimensions["A"].width = 12
     ws.column_dimensions["B"].width = 12
     for i in range(3, 3 + 2 * len(ordered)):
         ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = 10
 
-    # Body rows
     r = 3
     for sid in student_ids:
         ws.cell(row=r, column=1, value=sid)
         ws.cell(row=r, column=2, value=roster.get(sid, ""))
-        c = 3
-        for subj in ordered:
-            val = asg_map.get((sid, subj))
+        for index, subj in enumerate(ordered):
+            c = 3 + 2 * index
+            key = (sid, subj)
+            if key not in asg_map:
+                continue
+            val = asg_map[key]
             if val is None:
-                # unassigned or not chosen -> blank cells
-                c += 2
+                cell = ws.cell(row=r, column=c, value="미배정")
+                cell.alignment = center
+                cell.fill = unassigned_fill
+                ws.cell(row=r, column=c + 1).fill = unassigned_fill
                 continue
             slot, div = val
             ws.cell(row=r, column=c, value=slot if slot else "")
             ws.cell(row=r, column=c + 1, value=div if div and div > 0 else "")
-            c += 2
         r += 1
 
-    # Align all cells
     for row in ws.iter_rows(min_row=1, max_row=ws.max_row, min_col=1, max_col=ws.max_column):
         for cell in row:
             if cell.alignment is None or cell.alignment.horizontal is None:
@@ -382,1294 +414,26 @@ def build_export_xlsx(assignments_csv: Path | pd.DataFrame, output_xlsx: Path, s
 
     wb.save(output_xlsx)
 
+
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return f"""
-    <!doctype html>
-    <html lang=\"ko\">
-    <head>
-      <meta charset=\"utf-8\" />
-      <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
-      <title>고교학점제 이동반 편성 프로그램</title>
-      <script src=\"https://cdn.tailwindcss.com\"></script>
-      <style>
-        :root {{
-          --sage-50: #F6F8F6;
-          --sage-100: #E9F0EC;
-          --sage-200: #D5E2DA;
-          --sage-300: #C0D2C6;
-          --sage-400: #A8C0AE;
-          --sage-500: #8FAA96;
-          --sage-600: #7A957F;
-          --sage-700: #647A68;
-        }}
-        .bg-sage-50 {{ background-color: var(--sage-50); }}
-        .bg-sage-100 {{ background-color: var(--sage-100); }}
-        .bg-sage-500 {{ background-color: var(--sage-500); }}
-        .bg-sage-600 {{ background-color: var(--sage-600); }}
-        .hover\\:bg-sage-200:hover {{ background-color: var(--sage-200); }}
-        .hover\\:bg-sage-700:hover {{ background-color: var(--sage-700); }}
-        .text-sage-700 {{ color: var(--sage-700); }}
-        .text-sage-800 {{ color: var(--sage-700); }}
-        .ring-sage-200 {{ --tw-ring-color: var(--sage-200); }}
-        .ring-sage-300 {{ --tw-ring-color: var(--sage-300); }}
-        .focus\\:ring-sage-300:focus {{ --tw-ring-color: var(--sage-300); }}
-        .file\\:bg-sage-100 {{ background-color: var(--sage-100); }}
-        .file\\:text-sage-800 {{ color: var(--sage-700); }}
+    index_file = STATIC_DIR / "index.html"
+    return HTMLResponse(index_file.read_text(encoding="utf-8"))
+
+
+@app.get("/config")
+def runtime_config():
+    return {
+        "default_time_limit": SOLVER_TIME_LIMIT,
+        "max_time_limit": SOLVER_TIME_LIMIT,
+        "default_balance_time": SOLVER_BALANCE_TIME,
+        "max_balance_time": max(SOLVER_BALANCE_TIME, 60.0) if SOLVER_BALANCE_TIME > 0 else 0.0,
+        "max_upload_mb": max(1, MAX_UPLOAD_BYTES // (1024 * 1024)),
+    }
 
-        /* Pivot drag-and-drop insertion indicator */
-        .drop-line-before td {{ box-shadow: inset 0 3px 0 var(--sage-600); }}
-        .drop-line-after td {{ box-shadow: inset 0 -3px 0 var(--sage-600); }}
-      </style>
-    </head>
-    <body class=\"bg-sage-50 text-stone-800\">
-      <div class=\"mx-auto max-w-5xl p-6\">
-        <header class=\"mb-6\">
-          <h1 class=\"text-2xl font-semibold tracking-tight text-stone-900\">고교학점제 이동반 편성 프로그램</h1>
-          <p class=\"text-sm text-stone-500\">OR-Tools 기반 미배정 최소화 모델</p>
-        </header>
-
-        <section class=\"bg-white border border-stone-200 rounded-xl shadow-sm\">
-          <div class=\"p-5\">
-            <form id=\"run-form\" enctype=\"multipart/form-data\">
-              <div class=\"mb-4\">
-                <label class=\"block text-sm font-medium text-stone-700 mb-1\">고교학점제 신규 수강신청 프로그램의 수강신청-신청결과-템플릿다운로드 양식(.xlsx) 업로드</label>
-                <input class=\"block w-full text-sm file:mr-4 file:py-2 file:px-3 file:rounded-md file:border-0 file:text-sm file:font-medium file:bg-sage-100 file:text-sage-800 hover:file:bg-sage-200 border border-stone-300 rounded-lg p-2 bg-white\" type=\"file\" name=\"xlsx\" accept=\".xlsx\" required />
-              </div>
-
-              
-              <div id=\"group-row\" class=\"mb-4 hidden\"> 
-                <label class=\"block text-sm font-medium text-stone-700 mb-1\">선택그룹 (여러 개 선택 가능)</label>
-                <select id=\"group-select\" name=\"group\" multiple size=\"4\" class=\"w-full rounded-lg border border-stone-300 p-2 bg-white\"></select>
-                <p class=\"mt-1 text-xs text-stone-500\">여러 그룹을 포함하려면 Ctrl/Command 또는 Shift 키를 사용해 선택하세요. 아무 것도 선택하지 않으면 모든 그룹이 포함됩니다.</p>
-              </div>
-
-              <div id=\"inspect-wrap\" class=\"mb-4 hidden\">
-                <div class=\"rounded-lg border border-sage-200 bg-sage-50 p-3 text-sm\" id=\"inspect-body\"></div>
-              </div>
-
-              <div id=\"subject-preview-wrap\" class=\"mb-4 hidden rounded-lg border border-stone-200 bg-white shadow-inner\">
-                <div class=\"flex flex-col gap-2 border-b border-stone-200 p-3 md:flex-row md:items-center md:justify-between\">
-                  <div>
-                    <div class=\"text-sm font-medium text-stone-900\">과목별 개설 반 수</div>
-                    <p class=\"text-xs text-stone-500\">기본값은 자동입니다. 반 수를 고정할 과목만 숫자를 입력하세요.</p>
-                  </div>
-                  <div class=\"flex gap-2\">
-                    <button id=\"apply-section-recommend\" type=\"button\" class=\"rounded-md border border-sage-300 px-3 py-1 text-sm text-sage-700 hover:bg-sage-50\">추천값으로 고정</button>
-                    <button id=\"release-all-sections\" type=\"button\" class=\"rounded-md border border-stone-300 px-3 py-1 text-sm text-stone-600 hover:bg-stone-50\">모두 자동</button>
-                  </div>
-                </div>
-                <div class=\"overflow-x-auto\">
-                  <table class=\"min-w-full divide-y divide-stone-200 text-sm\">
-                    <thead class=\"bg-sage-100\">
-                      <tr>
-                        <th class=\"px-3 py-2 text-left font-medium text-stone-700\">과목</th>
-                        <th class=\"px-3 py-2 text-right font-medium text-stone-700\">선택인원</th>
-                        <th class=\"px-3 py-2 text-right font-medium text-stone-700\">권장 반 수</th>
-                        <th class=\"px-3 py-2 text-left font-medium text-stone-700\">개설 반 수</th>
-                        <th class=\"px-3 py-2 text-right font-medium text-stone-700\">평균 학생 수</th>
-                      </tr>
-                    </thead>
-                    <tbody id=\"subject-preview-body\" class=\"divide-y divide-stone-100 bg-white\"></tbody>
-                  </table>
-                </div>
-                <div class=\"border-t border-stone-200 p-3 text-xs text-stone-500\">
-                  자동 편성 시 평균 학생 수는 권장 반 수 기준 예상치입니다. 입력한 숫자를 지우면 자동으로 돌아갑니다.
-                </div>
-              </div>
-
-              <div class=\"grid grid-cols-1 md:grid-cols-3 gap-3\">
-                <div>
-                  <label class=\"block text-sm text-stone-700 mb-1\">선택수</label>
-                  <input class=\"w-full rounded-lg border border-stone-300 p-2 focus:outline-none focus:ring-2 focus:ring-sage-300\" type=\"number\" name=\"slots\" min=\"1\" value=\"4\" />
-                </div>
-                <div>
-                  <label class=\"block text-sm text-stone-700 mb-1\">섹션당 교실수</label>
-                  <input class=\"w-full rounded-lg border border-stone-300 p-2 focus:outline-none focus:ring-2 focus:ring-sage-300\" type=\"number\" name=\"rooms\" min=\"1\" value=\"7\" />
-                </div>
-                <div>
-                  <label class=\"block text-sm text-stone-700 mb-1\">섹션당 추가가능교실수</label>
-                  <input class=\"w-full rounded-lg border border-stone-300 p-2 focus:outline-none focus:ring-2 focus:ring-sage-300\" type=\"number\" name=\"extra\" min=\"0\" value=\"1\" />
-                </div>
-                <div>
-                  <label class=\"block text-sm text-stone-700 mb-1\">교실정원</label>
-                  <input class=\"w-full rounded-lg border border-stone-300 p-2 focus:outline-none focus:ring-2 focus:ring-sage-300\" type=\"number\" name=\"cap\" min=\"1\" value=\"28\" />
-                </div>
-                <div>
-                  <label class=\"block text-sm text-stone-700 mb-1\">교실최대정원</label>
-                  <input class=\"w-full rounded-lg border border-stone-300 p-2 focus:outline-none focus:ring-2 focus:ring-sage-300\" type=\"number\" name=\"maxcap\" min=\"1\" value=\"30\" />
-                </div>
-                <div>
-                  <label class=\"block text-sm text-stone-700 mb-1\">전체 섹션에서 추가가능한 교실수</label>
-                  <input class=\"w-full rounded-lg border border-stone-300 p-2 focus:outline-none focus:ring-2 focus:ring-sage-300\" type=\"number\" name=\"extra_total\" min=\"0\" placeholder=\"무제한이면 비워두기\" />
-                </div>
-              </div>
-              <div class=\"mt-5 flex items-center gap-3\">
-                <button id=\"run-submit\" type=\"submit\" class=\"px-4 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700 focus:ring-2 focus:ring-sage-300\">실행</button>
-                <a class=\"text-sm text-stone-500 hover:text-stone-700\" href=\"/docs\">API 문서 보기</a>
-              </div>
-            </form>
-          </div>
-        </section>
-
-        <section class=\"mt-6 bg-white border border-stone-200 rounded-xl shadow-sm\">
-          <div class=\"p-5\">
-            <div class=\"flex items-center justify-between mb-3\">
-              <h2 class=\"text-lg font-medium text-stone-900\">상태 & 결과</h2>
-              <span id=\"status-badge\" class=\"hidden inline-flex items-center px-2 py-1 text-xs rounded-full bg-sage-50 text-sage-700 ring-1 ring-sage-200\">PENDING</span>
-            </div>
-            <div id=\"status-note\" class=\"text-sm text-stone-500\">실행하면 여기에서 진행상황과 다운로드 링크가 표시됩니다.</div>
-            <div id=\"job-info\" class=\"mt-2 text-sm text-stone-600 hidden\"></div>
-            <div id=\"mascot\" class=\"mt-4 hidden flex justify-center items-center gap-4\">
-              <video id=\"mascot-video\" src=\"/asset/beori2.mp4\" autoplay loop muted playsinline class=\"w-36 h-36 md:w-40 md:h-40 object-contain rounded-lg shadow-sm ring-1 ring-sage-200\"></video>
-              <img id=\"mascot-done\" src=\"/asset/beori2_done.png\" onerror=\"this.onerror=null; this.src='/asset/beori_done2.png';\" alt=\"done\" class=\"hidden w-36 h-36 md:w-40 md:h-40 object-contain rounded-lg shadow-sm ring-1 ring-sage-200\" />
-            </div>
-              <div id=\"downloads\" class=\"mt-4 space-x-2 hidden\"></div>
-            <div id=\"pivot-wrap\" class=\"mt-6 hidden overflow-x-auto\">
-              <table id=\"pivot-table\" class=\"min-w-full text-sm\"></table>
-            </div>
-
-            <!-- Unassigned Detail Modal -->
-            <div id=\"unassigned-modal\" class=\"fixed inset-0 bg-black bg-opacity-50 hidden z-50 flex items-center justify-center\">
-              <div class=\"bg-white rounded-lg p-6 w-[720px] max-w-full mx-4 shadow-lg\">
-                <div class=\"flex justify-between items-center mb-4\">
-                  <div>
-                    <h3 id=\"unassigned-title\" class=\"text-lg font-medium text-stone-900\">미배정 학생</h3>
-                    <p id=\"unassigned-count\" class=\"text-xs text-stone-500\"></p>
-                  </div>
-                  <button id=\"close-unassigned\" class=\"text-stone-400 hover:text-stone-600\">
-                    <svg class=\"w-6 h-6\" fill=\"none\" stroke=\"currentColor\" viewBox=\"0 0 24 24\">
-                      <path stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"2\" d=\"M6 18L18 6M6 6l12 12\"></path>
-                    </svg>
-                  </button>
-                </div>
-                <div id=\"unassigned-content\" class=\"max-h-64 overflow-y-auto border border-stone-200 rounded-lg bg-sage-50 p-3 text-sm text-stone-700\">
-                  <div class=\"text-stone-500\">데이터를 불러오는 중...</div>
-                </div>
-              </div>
-            </div>
-
-            <!-- Constraint Settings Modal -->
-            <div id=\"constraint-modal\" class=\"fixed inset-0 bg-black bg-opacity-50 hidden z-50 flex items-center justify-center\">
-              <div class=\"bg-white rounded-lg p-6 w-96 max-w-full mx-4\">
-                <div class=\"flex justify-between items-center mb-4\">
-                  <h3 id=\"modal-subject-title\" class=\"text-lg font-medium text-stone-900\">과목 제약 조건 설정</h3>
-                  <button id=\"close-modal\" class=\"text-stone-400 hover:text-stone-600\">
-                    <svg class=\"w-6 h-6\" fill=\"none\" stroke=\"currentColor\" viewBox=\"0 0 24 24\">
-                      <path stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"2\" d=\"M6 18L18 6M6 6l12 12\"></path>
-                    </svg>
-                  </button>
-                </div>
-                <div class=\"space-y-4\">
-                  <div>
-                  <label class=\"block text-sm font-medium text-stone-700 mb-1\">동시간에 수업 가능한 교사 수</label>
-                  <input id=\"max-per-slot\" type=\"number\" min=\"0\" placeholder=\"제한 없음\" class=\"w-full rounded-lg border border-stone-300 p-2 focus:outline-none focus:ring-2 focus:ring-sage-300\" />
-                  <p class=\"mt-1 text-xs text-stone-500\">각 시간대에 이 과목이 개설할 수 있는 최대 반 수</p>
-                </div>
-                  <div class=\"flex justify-end space-x-3 pt-4\">
-                    <button id=\"clear-constraints\" class=\"px-4 py-2 text-stone-600 hover:text-stone-800\">제약 해제</button>
-                    <button id=\"save-constraints\" class=\"px-4 py-2 bg-sage-600 text-white rounded-lg hover:bg-sage-700\">저장</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <pre id=\"error-box\" class=\"mt-4 hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-3 whitespace-pre-wrap\"></pre>
-            
-          </div>
-        </section>
-
-        <footer class=\"mt-8 border-t border-stone-200 pt-6\">
-          <div class=\"text-xs text-stone-500 space-y-3\">
-            <div class=\"flex flex-col md:flex-row md:items-center md:justify-between gap-3\">
-              <div class=\"space-y-1\">
-                <p class=\"font-medium text-stone-700\">고교학점제 이동반 편성 프로그램</p>
-                <p class=\"text-stone-500\">개발: <a href=\"https://namgungyeon.tistory.com/138\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"text-sage-700 hover:text-sage-800 underline\">남궁연</a> (설악고등학교 교사)</p>
-              </div>
-
-              <div class=\"flex items-center gap-2\">
-                <a href=\"https://creativecommons.org/licenses/by-nc/4.0/\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"CC BY-NC 4.0 License\">
-                  <img src=\"https://img.shields.io/badge/License-CC%20BY--NC%204.0-lightgrey.svg\" alt=\"CC BY-NC 4.0 License\" class=\"h-5\" />
-                </a>
-              </div>
-            </div>
-
-            <p class=\"text-stone-400 text-[10px]\">이 프로그램은 교육 및 연구 목적으로 자유롭게 사용 가능합니다. 상업적 이용은 불가합니다.</p>
-          </div>
-        </footer>
-      </div>
-
-      <script>
-        const form = document.getElementById('run-form');
-        const submitBtn = document.getElementById('run-submit');
-        const statusBadge = document.getElementById('status-badge');
-        const statusNote = document.getElementById('status-note');
-        const downloads = document.getElementById('downloads');
-        const jobInfo = document.getElementById('job-info');
-        const errBox = document.getElementById('error-box');
-        const pivotWrap = document.getElementById('pivot-wrap');
-        const pivotTable = document.getElementById('pivot-table');
-        const inputFile = form.querySelector('input[name="xlsx"]');
-        const groupRow = document.getElementById('group-row');
-        const groupSel = document.getElementById('group-select');
-        const mascot = document.getElementById('mascot');
-        const mascotVideo = document.getElementById('mascot-video');
-        const mascotDone = document.getElementById('mascot-done');
-        const inspectWrap = document.getElementById('inspect-wrap');
-        const inspectBody = document.getElementById('inspect-body');
-        const subjectPreviewWrap = document.getElementById('subject-preview-wrap');
-        const subjectPreviewBody = document.getElementById('subject-preview-body');
-        const applySectionRecommendBtn = document.getElementById('apply-section-recommend');
-        const releaseAllSectionsBtn = document.getElementById('release-all-sections');
-        const capInput = form.querySelector('input[name="cap"]');
-        const unassignedModal = document.getElementById('unassigned-modal');
-        const unassignedTitle = document.getElementById('unassigned-title');
-        const unassignedCount = document.getElementById('unassigned-count');
-        const unassignedContent = document.getElementById('unassigned-content');
-        const closeUnassignedBtn = document.getElementById('close-unassigned');
-        let pollTimer = null;
-        let pivotData = null;
-        let lastInspect = null;
-        let sortAsc = false; // total sort direction (desc by default)
-        let pivotSortMode = 'subject'; // 'subject' | 'total'
-        let subjectSortAsc = true; // subject sort direction (asc by default)
-        let runStartMs = null;    // client-side ticking timer
-        let tickTimer = null;     // interval handle for elapsed seconds
-        let lastProgress = null;  // latest progress payload
-        const subjectConstraints = new Map();
-        let currentModalSubject = null;  // currently editing subject in modal
-        const fixedSectionTargets = new Map();
-        const normalizeGroupValue = (val) => (val === undefined || val === null) ? '' : String(val).trim();
-        let currentGroupFilter = new Set();
-        let subjectCounts = Object.create(null);
-        let currentJobId = null;          // latest job id (may be running)
-        let latestPivotJobId = null;      // job id tied to the pivot currently rendered
-        let rowOrderMode = 'total';       // 'total' | 'manual'
-        let manualSubjectOrder = [];      // subject name array
-        let pivotDnDInitialized = false;
-        let pivotDragSubject = null;
-        let pivotDragSubjectKey = null;
-        let pivotDropPosition = 'before'; // 'before' | 'after'
-        const SUBJECT_ORDER_STORAGE_KEY = 'hscredit_subject_order_v1';
-
-        function loadStoredSubjectOrder() {{
-          try {{
-            const raw = localStorage.getItem(SUBJECT_ORDER_STORAGE_KEY);
-            if (!raw) return [];
-            const arr = JSON.parse(raw);
-            return Array.isArray(arr) ? arr.map((s) => String(s)) : [];
-          }} catch (e) {{
-            return [];
-          }}
-        }}
-
-        function saveStoredSubjectOrder(order) {{
-          try {{
-            const uniq = [];
-            const seen = new Set();
-            (Array.isArray(order) ? order : []).forEach((s) => {{
-              const v = String(s);
-              if (!v || seen.has(v)) return;
-              seen.add(v);
-              uniq.push(v);
-            }});
-            localStorage.setItem(SUBJECT_ORDER_STORAGE_KEY, JSON.stringify(uniq));
-          }} catch (e) {{
-            // ignore
-          }}
-        }}
-
-        function initPivotDnD() {{
-          if (pivotDnDInitialized || !pivotTable) return;
-          pivotDnDInitialized = true;
-
-          const clearDragState = () => {{
-            pivotDragSubject = null;
-            pivotDragSubjectKey = null;
-            pivotTable.querySelectorAll('tr.dragging-row').forEach((el) => {{
-              el.classList.remove('dragging-row', 'opacity-70', 'ring-2', 'ring-sage-500', 'bg-sage-50');
-            }});
-            pivotTable.querySelectorAll('.subject-drag-handle.font-semibold').forEach((el) => {{
-              el.classList.remove('font-semibold', 'text-sage-700');
-            }});
-          }};
-
-          const clearDropHighlights = () => {{
-            pivotTable.querySelectorAll('tr.drop-line-before, tr.drop-line-after').forEach((el) => {{
-              el.classList.remove('drop-line-before', 'drop-line-after');
-            }});
-          }};
-
-          pivotTable.addEventListener('dragstart', (e) => {{
-            const handle = e.target.closest('.subject-drag-handle');
-            if (!handle) return;
-            const key = handle.getAttribute('data-subject-key');
-            if (!key) return;
-            pivotDragSubjectKey = key;
-            try {{
-              pivotDragSubject = decodeURIComponent(key);
-            }} catch (err) {{
-              pivotDragSubject = key;
-            }}
-            rowOrderMode = 'manual';
-            // Visually mark the row being dragged.
-            const row = pivotTable.querySelector(`tr[data-subject-key="${{escapeSelector(key)}}"]`);
-            if (row) {{
-              row.classList.add('dragging-row', 'opacity-70', 'ring-2', 'ring-sage-500', 'bg-sage-50');
-            }}
-            handle.classList.add('font-semibold', 'text-sage-700');
-            if (e.dataTransfer) {{
-              e.dataTransfer.effectAllowed = 'move';
-              e.dataTransfer.setData('text/plain', key);
-            }}
-          }});
-
-          pivotTable.addEventListener('dragover', (e) => {{
-            if (!pivotDragSubject) return;
-            const row = e.target.closest('tr[data-subject-key]');
-            if (!row) return;
-            if (row.classList.contains('dragging-row')) return;
-            e.preventDefault();
-            clearDropHighlights();
-            const rect = row.getBoundingClientRect();
-            const y = e.clientY - rect.top;
-            const before = y < rect.height / 2;
-            pivotDropPosition = before ? 'before' : 'after';
-            row.classList.add(before ? 'drop-line-before' : 'drop-line-after');
-          }});
-
-          pivotTable.addEventListener('drop', (e) => {{
-            if (!pivotDragSubject) return;
-            const row = e.target.closest('tr[data-subject-key]');
-            if (!row) return;
-            e.preventDefault();
-            clearDropHighlights();
-            const dropKey = row.getAttribute('data-subject-key');
-            if (!dropKey) return;
-            let dropSubject = dropKey;
-            try {{
-              dropSubject = decodeURIComponent(dropKey);
-            }} catch (err) {{
-              // keep as-is
-            }}
-            if (!pivotData || !Array.isArray(pivotData.rows)) return;
-            const subjectsNow = pivotData.rows.map((r) => String(r[0]));
-            if (!manualSubjectOrder || !manualSubjectOrder.length) {{
-              manualSubjectOrder = subjectsNow.slice();
-            }}
-            // Ensure manual order contains all current subjects (append missing)
-            const inOrder = new Set(manualSubjectOrder);
-            subjectsNow.forEach((s) => {{
-              if (!inOrder.has(s)) manualSubjectOrder.push(s);
-            }});
-
-            const from = pivotDragSubject;
-            const to = dropSubject;
-            if (!from || !to || from === to) return;
-            manualSubjectOrder = manualSubjectOrder.filter((s) => s !== from);
-            const toIndex = manualSubjectOrder.indexOf(to);
-            const baseIndex = Math.max(0, toIndex);
-            const insertAt = pivotDropPosition === 'after' ? baseIndex + 1 : baseIndex;
-            manualSubjectOrder.splice(insertAt, 0, from);
-            saveStoredSubjectOrder(manualSubjectOrder);
-            drawPivot();
-          }});
-
-          pivotTable.addEventListener('dragend', () => {{
-            clearDropHighlights();
-            clearDragState();
-          }});
-        }}
-
-        function applyGroupFilter(values) {{
-          const normalized = new Set((Array.isArray(values) ? values : []).map((v) => normalizeGroupValue(v)).filter(Boolean));
-          if (groupSel) {{
-            Array.from(groupSel.options || []).forEach((opt) => {{
-              const val = normalizeGroupValue(opt.value);
-              opt.selected = normalized.has(val);
-            }});
-          }}
-          currentGroupFilter = normalized;
-        }}
-
-        if (groupSel) {{
-          groupSel.addEventListener('change', () => {{
-            const selected = Array.from(groupSel.selectedOptions || [])
-              .map((opt) => normalizeGroupValue(opt.value))
-              .filter(Boolean);
-            currentGroupFilter = new Set(selected);
-            if (lastInspect) renderSubjectPreview(lastInspect);
-          }});
-        }}
-
-        function setStatus(text, color='sage') {{
-          statusBadge.textContent = text;
-          statusBadge.classList.remove('hidden');
-          statusBadge.className = `inline-flex items-center px-2 py-1 text-xs rounded-full bg-${{color}}-50 text-${{color}}-700 ring-1 ring-${{color}}-200`;
-        }}
-
-        function escapeHtml(str) {{
-          return String(str)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-        }}
-
-        function escapeSelector(str) {{
-          if (window.CSS && CSS.escape) {{
-            return CSS.escape(str);
-          }}
-          return String(str).replace(/"/g, '\\"');
-        }}
-
-        function closeUnassignedModal() {{
-          if (unassignedModal) {{
-            unassignedModal.classList.add('hidden');
-          }}
-        }}
-
-        async function openUnassignedModal(subjectName) {{
-          if (!unassignedModal || !subjectName) return;
-          const jobId = latestPivotJobId || currentJobId;
-          const safeName = String(subjectName);
-          const targetSubjectKey = safeName.trim();
-          if (unassignedTitle) unassignedTitle.textContent = `${{safeName}} - 미배정 학생`;
-          if (unassignedCount) unassignedCount.textContent = '';
-          if (unassignedContent) unassignedContent.innerHTML = '<div class=\"text-stone-500\">데이터를 불러오는 중...</div>';
-          unassignedModal.classList.remove('hidden');
-          if (!jobId) {{
-            if (unassignedContent) unassignedContent.innerHTML = '<div class=\"text-stone-500\">최근 실행 기록이 없습니다.</div>';
-            return;
-          }}
-          try {{
-            const res = await fetch(`/jobs/${{jobId}}/unassigned/${{encodeURIComponent(safeName)}}`);
-            if (!res.ok) throw new Error('조회 실패');
-            const js = await res.json();
-            const list = Array.isArray(js.students) ? js.students : [];
-            if (unassignedCount) {{
-              unassignedCount.textContent = list.length ? `미배정 ${{list.length}}명` : '미배정 없음';
-            }}
-            if (!unassignedContent) return;
-            if (!list.length) {{
-              unassignedContent.innerHTML = '<div class=\"text-stone-500\">미배정 학생이 없습니다.</div>';
-              return;
-            }}
-            const rows = list.map((st, idx) => {{
-              const sid = escapeHtml(st.student_id ?? st.id ?? '');
-              const nm = escapeHtml(st.name ?? '');
-              const choices = Array.isArray(st.choices) ? st.choices : [];
-              const choiceBadges = choices.map((ch) => {{
-                const rawSubj = (ch?.subject ?? '').toString();
-                const subj = escapeHtml(rawSubj);
-                const status = (ch?.status ?? '').toString();
-                const slot = (ch?.slot ?? '').toString().trim();
-                const badgeText = status === 'assigned' ? (slot || '배정') : '미배정';
-                const badgeClass = status === 'assigned' ? 'bg-sage-100 text-sage-700' : 'bg-rose-100 text-rose-700';
-                const highlight = rawSubj.trim() === targetSubjectKey ? 'font-semibold text-stone-900' : 'text-stone-700';
-                return `<span class=\"inline-flex items-center gap-1 px-2 py-1 rounded-full border border-stone-200 bg-white text-xs\">
-                  <span class=\"${{highlight}}\">${{subj}}</span>
-                  <span class=\"px-1 rounded ${{badgeClass}}\">${{escapeHtml(badgeText)}}</span>
-                </span>`;
-              }}).join(' ');
-              const choicesCell = choiceBadges || '<span class=\"text-stone-500\">-</span>';
-              return `<tr class=\"odd:bg-white even:bg-sage-50\">
-                <td class=\"px-2 py-1 text-right text-stone-500\">${{idx + 1}}</td>
-                <td class=\"px-2 py-1 font-mono text-sm text-stone-800\">${{sid}}</td>
-                <td class=\"px-2 py-1 text-sm text-stone-800\">${{nm || '-'}}</td>
-                <td class=\"px-2 py-1 text-sm text-stone-800\"><div class=\"flex flex-wrap gap-1\">${{choicesCell}}</div></td>
-              </tr>`;
-            }}).join('');
-            unassignedContent.innerHTML = `
-              <div class=\"overflow-x-auto\">
-                <table class=\"min-w-full text-xs\">
-                  <thead class=\"bg-sage-100 text-stone-700\">
-                    <tr>
-                      <th class=\"px-2 py-1 text-right w-10\">#</th>
-                      <th class=\"px-2 py-1 text-left\">학번</th>
-                      <th class=\"px-2 py-1 text-left\">이름</th>
-                      <th class=\"px-2 py-1 text-left\">선택 과목 (배정)</th>
-                    </tr>
-                  </thead>
-                  <tbody>${{rows}}</tbody>
-                </table>
-              </div>`;
-          }} catch (err) {{
-            if (unassignedContent) {{
-              unassignedContent.innerHTML = '<div class=\"text-rose-600 text-sm\">불러오는 중 오류가 발생했습니다.</div>';
-            }}
-          }}
-        }}
-
-        async function downloadExportXlsx(jobId) {{
-          if (!jobId) throw new Error('작업 ID가 없습니다.');
-          // Use the currently rendered pivot row order (manual/total) as the export column order.
-          const order = Array.from(pivotTable?.querySelectorAll('tbody tr[data-subject-key]') || [])
-            .map((tr) => {{
-              const key = tr.getAttribute('data-subject-key') || '';
-              try {{ return decodeURIComponent(key); }} catch (e) {{ return key; }}
-            }})
-            .filter((s) => s && s.trim());
-
-          const res = await fetch(`/jobs/${{jobId}}/export`, {{
-            method: 'POST',
-            headers: {{ 'Content-Type': 'application/json' }},
-            body: JSON.stringify({{ subject_order: order }}),
-          }});
-          if (!res.ok) {{
-            let msg = '내보내기 실패';
-            try {{
-              const js = await res.json();
-              msg = js.error || msg;
-            }} catch (e) {{}}
-            throw new Error(msg);
-          }}
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = '배정결과.xlsx';
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }}
-
-        function recommendedSections(count) {{
-          const capVal = Math.max(1, parseInt(capInput?.value || '28', 10) || 28);
-          const demand = Number(count || 0);
-          if (demand <= 0) return 0;
-          return Math.max(1, Math.ceil(demand / capVal));
-        }}
-
-        function clearDownloads() {{
-          downloads.innerHTML = '';
-          downloads.classList.add('hidden');
-        }}
-
-        function slotPastelClassFromCol(colName) {{
-          // colName example: "A-1", "B-3" (pivotData.columns entries after Total)
-          try {{
-            const slot = String(colName || '').split('-', 1)[0].trim().toUpperCase();
-            switch (slot) {{
-              case 'A': return 'bg-amber-50';
-              case 'B': return 'bg-sky-50';
-              case 'C': return 'bg-rose-50';
-              case 'D': return 'bg-emerald-50';
-              case 'E': return 'bg-violet-50';
-              case 'F': return 'bg-lime-50';
-              default: return 'bg-sage-50';
-            }}
-          }} catch (e) {{
-            return 'bg-sage-50';
-          }}
-        }}
-
-        function drawPivot() {{
-          const cols = pivotData.columns;
-          const rawRows = pivotData.rows.slice();
-          let rows = [];
-          if (rowOrderMode === 'manual') {{
-            if (!manualSubjectOrder || !manualSubjectOrder.length) {{
-              manualSubjectOrder = loadStoredSubjectOrder();
-            }}
-            const rowBySubject = new Map(rawRows.map((r) => [String(r[0]), r]));
-            const subjectsNow = rawRows.map((r) => String(r[0]));
-            const subjectsSet = new Set(subjectsNow);
-            const order = [];
-            const seen = new Set();
-            (Array.isArray(manualSubjectOrder) ? manualSubjectOrder : []).forEach((s) => {{
-              const subj = String(s);
-              if (!subj || seen.has(subj) || !subjectsSet.has(subj)) return;
-              seen.add(subj);
-              order.push(subj);
-            }});
-            subjectsNow.forEach((subj) => {{
-              if (!seen.has(subj)) {{
-                seen.add(subj);
-                order.push(subj);
-              }}
-            }});
-            manualSubjectOrder = order.slice();
-            saveStoredSubjectOrder(manualSubjectOrder);
-            rows = order.map((subj) => rowBySubject.get(subj)).filter(Boolean);
-          }} else {{
-            if (pivotSortMode === 'total') {{
-              rows = rawRows.sort((a, b) => {{
-                const va = Number(a[1] || 0);
-                const vb = Number(b[1] || 0);
-                return sortAsc ? (va - vb) : (vb - va);
-              }});
-            }} else {{
-              const normSubj = (s) => String(s ?? '').trim().replace(/\\s+/g, ' ');
-              rows = rawRows.sort((a, b) => {{
-                const cmp = normSubj(a[0]).localeCompare(normSubj(b[0]), 'ko', {{ numeric: true, sensitivity: 'base' }});
-                return subjectSortAsc ? cmp : -cmp;
-              }});
-            }}
-          }}
-          // Build grouped headers
-          const groups = pivotData.groups || [];
-          const slotMeta = pivotData.slot_meta || {{}};
-          const totalHeaderSuffix = rowOrderMode === 'manual' ? ' · 수동정렬' : '';
-          const totalSortIndicator = (rowOrderMode === 'manual' || pivotSortMode !== 'total')
-            ? ''
-            : (' ' + (sortAsc ? '▲' : '▼'));
-          const subjectSortIndicator = (rowOrderMode === 'manual' || pivotSortMode !== 'subject')
-            ? ''
-            : (' ' + (subjectSortAsc ? '▲' : '▼'));
-          let hTop = '<tr>' +
-            '<th id="th-subject" class="px-3 py-2 text-left text-stone-700 border-b border-stone-200 cursor-pointer select-none" rowspan="2">Subject' + subjectSortIndicator + '</th>' +
-            '<th id="th-total" class="px-3 py-2 text-right text-stone-700 border-b border-stone-200 cursor-pointer select-none" rowspan="2">총인원(미배정)' + totalSortIndicator + totalHeaderSuffix + '</th>';
-          for (const g of groups) {{
-            const meta = slotMeta[g.slot] || {{}};
-            const opened = Number(meta.sections_open || 0).toLocaleString();
-            hTop += `<th class=\"px-3 py-2 text-center text-stone-700 border-b border-stone-200\" colspan=\"${{g.sections.length}}\">` +
-                    `<div class=\"font-medium\">${{g.slot}}</div>` +
-                    `<div class=\"text-xs text-stone-500\">총 ${{opened}}반</div>` +
-                    `</th>`;
-          }}
-          hTop += '</tr>';
-          let hSub = '<tr>';
-          for (const g of groups) {{
-            for (const n of g.sections) {{
-              hSub += `<th class=\"px-3 py-1 text-right text-stone-600 border-b border-stone-200\">${{n}}</th>`;
-            }}
-          }}
-          hSub += '</tr>';
-          const trs = rows.map(r => {{
-            const subject = String(r[0]);
-            const subjectKey = encodeURIComponent(subject);
-            const total = Number(r[1] || 0);
-            const ua = (pivotData.row_meta && pivotData.row_meta[subject]) ? Number(pivotData.row_meta[subject].unassigned || 0) : 0;
-            const safeSubject = escapeHtml(subject);
-            let cells = '';
-            // Subject with gear icon
-            const hasConstraints = subjectConstraints.has(subject);
-            const constraintIndicator = hasConstraints ?
-              '<span class="inline-block w-2 h-2 bg-sage-500 rounded-full ml-1" title="제약 조건 설정됨"></span>' : '';
-            cells += `<td class="px-3 py-1 text-left border-b border-stone-100">
-              <div class="flex items-center gap-2">
-                <span class="subject-drag-handle text-stone-400 hover:text-stone-600 select-none cursor-move" draggable="true" data-subject-key="${{subjectKey}}" title="드래그하여 과목 순서 변경">⋮⋮</span>
-                <span>${{safeSubject}}</span>
-                ${{constraintIndicator}}
-                <button type="button" data-subject="${{safeSubject}}" class="constraint-btn text-stone-400 hover:text-stone-600" title="제약 조건 설정">
-                  <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
-                  </svg>
-                </button>
-              </div>
-            </td>`;
-            // Total (Unassigned)
-            const uaBadge = ua > 0
-              ? `<button type="button" class="unassigned-btn text-rose-600 underline decoration-dotted hover:text-rose-700 focus:outline-none cursor-pointer" data-subject="${{safeSubject}}" title="미배정 학번 보기">${{ua.toLocaleString()}}</button>`
-              : `<span class="text-stone-500">${{ua.toLocaleString()}}</span>`;
-            cells += `<td class=\"px-3 py-1 text-right border-b border-stone-100\">${{total.toLocaleString()}} (${{uaBadge}})</td>`;
-            // Section counts start at index 2
-            for (let i = 2; i < r.length; i++) {{
-              const v = Number(r[i] || 0);
-              const colName = cols[i];
-              const pastel = v > 0 ? slotPastelClassFromCol(colName) : '';
-              cells += `<td class=\"px-3 py-1 text-right border-b border-stone-100 ${{pastel}}\">${{v.toLocaleString()}}</td>`;
-            }}
-            return `<tr class=\"odd:bg-white even:bg-sage-50\" data-subject-key=\"${{subjectKey}}\">${{cells}}</tr>`;
-          }}).join('');
-          pivotTable.innerHTML = `
-            <thead class=\"bg-sage-100 sticky top-0\">${{hTop}}${{hSub}}</thead>
-            <tbody>${{trs}}</tbody>
-          `;
-          pivotWrap.classList.remove('hidden');
-          initPivotDnD();
-          // Attach sorter
-          const thSubject = document.getElementById('th-subject');
-          if (thSubject) {{
-            thSubject.onclick = () => {{
-              rowOrderMode = 'total';
-              pivotSortMode = 'subject';
-              subjectSortAsc = !subjectSortAsc;
-              drawPivot();
-            }};
-            thSubject.title = '과목명 정렬 토글 (클릭 시 수동정렬 해제)';
-          }}
-          const thTotal = document.getElementById('th-total');
-          if (thTotal) {{
-            thTotal.onclick = () => {{
-              rowOrderMode = 'total';
-              pivotSortMode = 'total';
-              sortAsc = !sortAsc;
-              drawPivot();
-            }};
-            thTotal.title = '총인원 정렬 (클릭 시 수동정렬 해제)';
-          }}
-        }}
-
-        function renderPivot(pivot) {{
-          pivotData = pivot;
-          if (!pivot || !pivot.columns || !pivot.rows) {{
-            pivotWrap.classList.add('hidden');
-            pivotTable.innerHTML = '';
-            return;
-          }}
-          // Load saved manual order for later drag/reorder, but keep default view sorting by subject.
-          const stored = loadStoredSubjectOrder();
-          if (stored && stored.length) manualSubjectOrder = stored.slice();
-          drawPivot();
-        }}
-
-        // Preview with optional group filtering
-        function renderSubjectPreview(info) {{
-          try {{
-            const subjects = Array.isArray(info?.subjects) ? info.subjects : [];
-            const hasGroupFilter = currentGroupFilter && currentGroupFilter.size > 0;
-            const list = hasGroupFilter
-              ? subjects.filter((s) => currentGroupFilter.has(normalizeGroupValue(s?.group)))
-              : subjects;
-            subjectCounts = Object.create(null);
-            if (!list.length) {{
-              subjectPreviewBody.innerHTML = '<tr><td class=\"px-3 py-3 text-sm text-stone-500\">표시할 과목이 없습니다.</td></tr>';
-              subjectPreviewWrap.classList.remove('hidden');
-              return;
-            }}
-            const rows = list.map((s) => {{
-              const name = (s?.name ?? '').toString().trim();
-              if (!name) return '';
-              const count = Number(s?.count ?? 0);
-              subjectCounts[name] = count;
-              const recommended = recommendedSections(count);
-              const displayVal = fixedSectionTargets.get(name) ?? '';
-              const effectiveSections = displayVal !== '' ? Number(displayVal) : (recommended > 0 ? recommended : 0);
-              const averageText = effectiveSections > 0 ? (count / effectiveSections).toFixed(1) : '-';
-              const safeName = escapeHtml(name);
-              const hasOtherConstraints = subjectConstraints.has(name);
-              const indicator = hasOtherConstraints ? '<span class="inline-block w-2 h-2 bg-sage-500 rounded-full" title="기타 제약 있음"></span>' : '';
-              const groupLabel = (s?.group ?? '').toString().trim();
-              const groupBadge = groupLabel ? `<span class="text-xs px-2 py-0.5 rounded-full bg-sage-100 text-sage-700">${{escapeHtml(groupLabel)}}</span>` : '';
-              return `
-                <tr class="odd:bg-white even:bg-sage-50">
-                  <td class="px-3 py-2 align-top">
-                    <div class="flex items-center gap-2 flex-wrap">
-                      <span class="font-medium text-stone-800 truncate" title="${{safeName}}">${{safeName}}</span>
-                      ${{groupBadge}}
-                      ${{indicator}}
-                      <button type="button" data-subject="${{safeName}}" class="constraint-btn text-stone-400 hover:text-stone-600" title="제약 조건 설정">
-                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
-                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
-                        </svg>
-                      </button>
-                    </div>
-                    <div class="text-xs text-stone-500 mt-0.5">선택 ${{count.toLocaleString()}}명</div>
-                  </td>
-                  <td class="px-3 py-2 text-right align-top">${{count.toLocaleString()}}</td>
-                  <td class="px-3 py-2 text-right align-top">${{recommended}}</td>
-                  <td class="px-3 py-2 align-top">
-                    <div class="flex items-center gap-2">
-                      <input type="number" min="0" class="section-input w-20 rounded-md border border-stone-300 px-2 py-1 text-right"
-                        data-subject="${{safeName}}" value="${{displayVal}}" placeholder="자동" />
-                      <button type="button" class="section-reset text-xs text-stone-500 hover:text-stone-700"
-                        data-subject="${{safeName}}" data-recommended="${{recommended}}" title="권장 반 수로 고정">↺</button>
-                    </div>
-                  </td>
-                  <td class="px-3 py-2 text-right align-top">
-                    <span class="avg-text" data-subject="${{safeName}}" data-count="${{count}}" data-recommended="${{recommended}}">${{averageText}}</span>
-                  </td>
-                </tr>`;
-            }}).filter(Boolean).join('');
-            subjectPreviewBody.innerHTML = rows;
-            subjectPreviewWrap.classList.remove('hidden');
-            subjectPreviewBody.querySelectorAll('.section-input').forEach((inp) => {{
-              inp.addEventListener('input', () => handleSectionInput(inp));
-            }});
-            subjectPreviewBody.querySelectorAll('.section-reset').forEach((btn) => {{
-              btn.addEventListener('click', () => resetSectionValue(btn));
-            }});
-          }} catch (err) {{
-            console.warn('preview render error', err);
-            subjectPreviewBody.innerHTML = '';
-            subjectPreviewWrap.classList.add('hidden');
-          }}
-        }}
-
-        if (applySectionRecommendBtn) {{
-          applySectionRecommendBtn.addEventListener('click', () => {{
-            if (!lastInspect) return;
-            Object.entries(subjectCounts).forEach(([name, count]) => {{
-              const rec = recommendedSections(count);
-              if (rec > 0) fixedSectionTargets.set(name, rec);
-              else fixedSectionTargets.delete(name);
-            }});
-            renderSubjectPreview(lastInspect);
-          }});
-        }}
-        if (releaseAllSectionsBtn) {{
-          releaseAllSectionsBtn.addEventListener('click', () => {{
-            fixedSectionTargets.clear();
-            if (lastInspect) renderSubjectPreview(lastInspect);
-          }});
-        }}
-
-        function handleSectionInput(inputEl) {{
-          const subj = inputEl?.dataset?.subject;
-          if (!subj) return;
-          const raw = inputEl.value.trim();
-          if (raw === '') fixedSectionTargets.delete(subj);
-          else fixedSectionTargets.set(subj, Number(raw));
-          updateAverageDisplay(subj);
-        }}
-
-        function resetSectionValue(btn) {{
-          const subj = btn?.dataset?.subject;
-          if (!subj) return;
-          const rec = parseInt(btn.dataset.recommended || '0', 10);
-          const target = Array.from(subjectPreviewBody.querySelectorAll('.section-input')).find((el) => el.dataset.subject === subj);
-          if (target) {{
-            target.value = rec > 0 ? rec : '';
-            handleSectionInput(target);
-          }}
-        }}
-
-        function updateAverageDisplay(subjectName) {{
-          const sel = escapeSelector(subjectName);
-          const avgEl = subjectPreviewBody.querySelector(`.avg-text[data-subject=\"${{sel}}\"]`);
-          if (!avgEl) return;
-          const count = Number(avgEl.dataset.count || subjectCounts[subjectName] || 0);
-          const recommended = Number(avgEl.dataset.recommended || 0);
-          const input = subjectPreviewBody.querySelector(`.section-input[data-subject=\"${{sel}}\"]`);
-          let sections = null;
-          if (input) {{
-            const val = input.value.trim();
-            if (val !== '') sections = Number(val);
-          }}
-          if (sections === null) {{
-            sections = recommended > 0 ? recommended : null;
-          }}
-          if (sections && sections > 0) {{
-            avgEl.textContent = (count / sections).toFixed(1);
-          }} else {{
-            avgEl.textContent = '-';
-          }}
-        }}
-
-        // Inspect uploaded file for quick preview (groups, semesters, subjects, headcount)
-        async function inspectFile(file) {{
-          const fd = new FormData();
-          fd.append('xlsx', file);
-          const res = await fetch('/inspect', {{ method: 'POST', body: fd }});
-          const js = await res.json();
-          if (!res.ok) throw new Error(js.error || '엑셀 파일을 읽지 못했습니다.');
-          return js;
-        }}
-
-        inputFile.addEventListener('change', async (e) => {{
-          const f = e.target.files && e.target.files[0];
-          if (groupSel) {{
-            groupSel.innerHTML = '';
-            groupSel.multiple = false;
-            groupSel.size = 1;
-          }}
-          groupRow.classList.add('hidden');
-          applyGroupFilter([]);
-          closeConstraintModal();
-          subjectConstraints.clear();
-          fixedSectionTargets.clear();
-          subjectCounts = Object.create(null);
-          lastInspect = null;
-          errBox.classList.add('hidden');
-          subjectPreviewBody.innerHTML = '';
-          subjectPreviewWrap.classList.add('hidden');
-          if (!f) return;
-          try {{
-            const info = await inspectFile(f);
-            if (inputFile.files[0] !== f) return;
-            const groups = (info && Array.isArray(info.groups)) ? info.groups : [];
-            // Suggest rooms by class_count
-            const roomsInp = form.querySelector('input[name="rooms"]');
-            if (roomsInp && Number(info?.class_count||0) > 0) roomsInp.value = String(Number(info.class_count));
-            // Cache and render preview
-            lastInspect = info;
-            renderSubjectPreview(lastInspect);
-            const enableLegacyPreview = false;
-            // Inline preview (kept for backward-compat; ensure braces escaped in f-string)
-            if (enableLegacyPreview) {{
-            try {{
-              const subs = Array.isArray(info?.subjects) ? info.subjects : [];
-              const slots = Number(form.querySelector('input[name="slots"]').value || 4);
-              const labels = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.slice(0, Math.max(0, slots)).split('');
-              if (subs.length) {{
-                let thead = '<tr>' +
-                  '<th class="px-3 py-2 text-left text-stone-700 border-b border-stone-200">Subject</th>' +
-                  '<th class="px-3 py-2 text-right text-stone-700 border-b border-stone-200">총인원</th>';
-                for (const lb of labels) {{ thead += `<th class=\"px-3 py-2 text-right text-stone-700 border-b border-stone-200\">${{lb}}</th>`; }}
-                thead += '</tr>';
-                const rows = subs.map(s => {{
-                  const total = Number(s.count||0).toLocaleString();
-              const hasConstraints = subjectConstraints.has(s.name);
-                  const constraintIndicator = hasConstraints ?
-                    '<span class="inline-block w-2 h-2 bg-sage-500 rounded-full ml-1" title="제약 조건 설정됨"></span>' : '';
-                  let cells = '';
-                  cells += `<td class="px-3 py-1 text-left border-b border-stone-100">
-                    <div class="flex items-center gap-2">
-                      <span>${{s.name}}</span>
-                      ${{constraintIndicator}}
-                      <button type="button" data-subject="${{s.name}}" class="constraint-btn text-stone-400 hover:text-stone-600" title="제약 조건 설정">
-                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
-                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
-                        </svg>
-                      </button>
-                    </div>
-                  </td>`;
-                  cells += `<td class=\"px-3 py-1 text-right border-b border-stone-100\">${{total}}</td>`;
-                  for (const _ of labels) {{ cells += `<td class=\"px-3 py-1 text-right border-b border-stone-100\">0</td>`; }}
-                  return `<tr class=\"odd:bg-white even:bg-sage-50\">${{cells}}</tr>`;
-                }}).join('');
-                pivotTable.innerHTML = `<thead class=\"bg-sage-100\">${{thead}}</thead><tbody>${{rows}}</tbody>`;
-                pivotWrap.classList.remove('hidden');
-              }}
-            }} catch (err) {{ console.warn('preview render error', err); }}
-            }}
-            // Render preview summary
-            inspectBody.innerHTML = '';
-            inspectWrap.classList.add('hidden');
-            // Group selection
-            if (groupSel) {{
-              groupSel.innerHTML = '';
-              if (groups.length > 1) {{
-                groupSel.multiple = true;
-                groupSel.size = Math.min(groups.length, 6);
-                for (const g of groups) {{
-                  const opt = document.createElement('option');
-                  opt.value = String(g);
-                  opt.textContent = String(g);
-                  groupSel.appendChild(opt);
-                }}
-                applyGroupFilter([]);
-                groupRow.classList.remove('hidden');
-              }} else if (groups.length === 1) {{
-                groupSel.multiple = false;
-                groupSel.size = 1;
-                const opt = document.createElement('option');
-                opt.value = String(groups[0]);
-                opt.textContent = String(groups[0]);
-                opt.selected = true;
-                groupSel.appendChild(opt);
-                applyGroupFilter([groups[0]]);
-                groupRow.classList.add('hidden');
-              }} else {{
-                groupSel.multiple = false;
-                groupSel.size = 1;
-                applyGroupFilter([]);
-                groupRow.classList.add('hidden');
-              }}
-            }}
-            renderSubjectPreview(lastInspect);
-          }} catch (err) {{
-            if (inputFile.files[0] !== f) return;
-            console.warn('inspect error', err);
-            errBox.textContent = err.message || String(err);
-            errBox.classList.remove('hidden');
-            inspectBody.innerHTML = '';
-            inspectWrap.classList.add('hidden');
-            subjectPreviewBody.innerHTML = '';
-            subjectPreviewWrap.classList.add('hidden');
-          }}
-        }});
-
-        const slotsInp = form.querySelector('input[name="slots"]');
-        const rerenderPreview = () => {{ if (lastInspect) renderSubjectPreview(lastInspect); }};
-        if (slotsInp) {{
-          slotsInp.addEventListener('input', rerenderPreview);
-          slotsInp.addEventListener('change', rerenderPreview);
-        }}
-        if (capInput) {{
-          capInput.addEventListener('input', rerenderPreview);
-          capInput.addEventListener('change', rerenderPreview);
-        }}
-
-        // Constraint modal functions
-        const constraintModal = document.getElementById('constraint-modal');
-        const modalTitle = document.getElementById('modal-subject-title');
-        const maxPerSlotInput = document.getElementById('max-per-slot');
-        const closeModalBtn = document.getElementById('close-modal');
-        const clearConstraintsBtn = document.getElementById('clear-constraints');
-        const saveConstraintsBtn = document.getElementById('save-constraints');
-
-        function openConstraintModal(subjectName) {{
-          currentModalSubject = subjectName;
-          modalTitle.textContent = `${{subjectName}} - 제약 조건 설정`;
-
-          // Load existing constraints
-          maxPerSlotInput.value = subjectConstraints.get(subjectName)?.maxPerSlot ?? '';
-
-          constraintModal.classList.remove('hidden');
-        }}
-
-        function closeConstraintModal() {{
-          constraintModal.classList.add('hidden');
-          currentModalSubject = null;
-        }}
-
-        function saveConstraints() {{
-          if (!currentModalSubject) return;
-
-          const maxPerSlot = maxPerSlotInput.value.trim();
-
-          if (!maxPerSlot) {{
-            // No constraints - remove from object
-            subjectConstraints.delete(currentModalSubject);
-          }} else {{
-            if (!maxPerSlotInput.reportValidity()) return;
-            subjectConstraints.set(currentModalSubject, {{maxPerSlot: Number(maxPerSlot)}});
-          }}
-
-          // Re-render current table to show constraint indicators
-          if (lastInspect) {{
-            renderSubjectPreview(lastInspect);
-          }} else if (pivotData) {{
-            drawPivot();
-          }}
-
-          closeConstraintModal();
-        }}
-
-        function clearConstraints() {{
-          if (!currentModalSubject) return;
-          subjectConstraints.delete(currentModalSubject);
-
-          // Re-render current table
-          if (lastInspect) {{
-            renderSubjectPreview(lastInspect);
-          }} else if (pivotData) {{
-            drawPivot();
-          }}
-
-          closeConstraintModal();
-        }}
-
-        // Modal event listeners
-        closeModalBtn.addEventListener('click', closeConstraintModal);
-        saveConstraintsBtn.addEventListener('click', saveConstraints);
-        clearConstraintsBtn.addEventListener('click', clearConstraints);
-        if (closeUnassignedBtn) closeUnassignedBtn.addEventListener('click', closeUnassignedModal);
-
-        // Close modal when clicking outside
-        constraintModal.addEventListener('click', (e) => {{
-          if (e.target === constraintModal) closeConstraintModal();
-        }});
-        if (unassignedModal) {{
-          unassignedModal.addEventListener('click', (e) => {{
-            if (e.target === unassignedModal) closeUnassignedModal();
-          }});
-        }}
-
-        // Close modal on Escape key
-        document.addEventListener('keydown', (e) => {{
-          if (e.key === 'Escape') {{
-            if (constraintModal && !constraintModal.classList.contains('hidden')) {{
-              closeConstraintModal();
-            }}
-            if (unassignedModal && !unassignedModal.classList.contains('hidden')) {{
-              closeUnassignedModal();
-            }}
-          }}
-        }});
-
-        // Add event delegation for constraint buttons
-        document.addEventListener('click', (e) => {{
-          const onceLink = e.target.closest('a[data-once]');
-          if (onceLink) {{
-            // 서버는 이 파일을 한 번 내려준 뒤 바로 삭제하므로, 다시 누를 수 없게 표시한다.
-            setTimeout(() => {{
-              onceLink.removeAttribute('href');
-              onceLink.classList.add('opacity-50', 'pointer-events-none');
-              onceLink.title = '이미 내려받아 서버에서 삭제된 파일입니다.';
-              if (!onceLink.textContent.includes('✓')) onceLink.textContent += ' ✓';
-            }}, 0);
-            return;
-          }}
-          if (e.target.closest('.export-btn')) {{
-            const btn = e.target.closest('.export-btn');
-            const jobId = btn.getAttribute('data-job') || (latestPivotJobId || currentJobId);
-            btn.disabled = true;
-            btn.classList.add('opacity-60', 'cursor-not-allowed');
-            const prev = statusNote.textContent;
-            statusNote.textContent = '배정결과.xlsx 생성 중...';
-            downloadExportXlsx(jobId)
-              .catch((err) => {{
-                console.warn('export error', err);
-                errBox.textContent = String(err);
-                errBox.classList.remove('hidden');
-              }})
-              .finally(() => {{
-                btn.disabled = false;
-                btn.classList.remove('opacity-60', 'cursor-not-allowed');
-                statusNote.textContent = prev;
-              }});
-            return;
-          }}
-          if (e.target.closest('.unassigned-btn')) {{
-            const btn = e.target.closest('.unassigned-btn');
-            const subject = btn.getAttribute('data-subject');
-            if (subject) {{
-              openUnassignedModal(subject);
-            }}
-            return;
-          }}
-          if (e.target.closest('.constraint-btn')) {{
-            const btn = e.target.closest('.constraint-btn');
-            const subject = btn.getAttribute('data-subject');
-            if (subject) {{
-              openConstraintModal(subject);
-            }}
-          }}
-        }});
-
-        // Make functions globally available (for backward compatibility)
-        window.openConstraintModal = openConstraintModal;
-
-        function selectedSettings(settings) {{
-          return Object.fromEntries(
-            [...settings].filter(([subject]) => Object.hasOwn(subjectCounts, subject))
-          );
-        }}
-
-        form.addEventListener('submit', async (e) => {{
-          e.preventDefault();
-          clearDownloads();
-          errBox.classList.add('hidden');
-          statusNote.textContent = '업로드 중...';
-          setStatus('PENDING');
-          submitBtn.disabled = true;
-          try {{
-            const fd = new FormData(form);
-            fd.set('constraints_json', JSON.stringify(selectedSettings(subjectConstraints)));
-            fd.set('section_totals_json', JSON.stringify(selectedSettings(fixedSectionTargets)));
-            const res = await fetch('/run', {{ method: 'POST', body: fd }});
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || '실행 실패');
-            currentJobId = data.job;
-            jobInfo.classList.remove('hidden');
-            jobInfo.textContent = `작업 ID: ${{data.job}}`;
-            statusNote.textContent = '대기열에 추가되었습니다. 처리 중...';
-            if (pollTimer) clearInterval(pollTimer);
-            pollTimer = setInterval(async () => {{
-              try {{
-              const st = await fetch(`/jobs/${{data.job}}`);
-              const js = await st.json();
-              if (!st.ok) throw new Error(st.status === 404 ? '작업이 만료되었거나 서버가 재시작되었습니다. 파일을 다시 업로드해 주세요.' : (js.error || '진행 상태를 불러오지 못했습니다.'));
-              if (js.status === 'RUNNING') {{
-                setStatus('RUNNING');
-                if (mascot) mascot.classList.remove('hidden');
-                if (mascotVideo) mascotVideo.classList.remove('hidden');
-                if (mascotDone) mascotDone.classList.add('hidden');
-                if (js.progress) {{ lastProgress = js.progress; }}
-                if (runStartMs === null) {{
-                  runStartMs = Date.now();
-                  if (tickTimer) {{ clearInterval(tickTimer); tickTimer = null; }}
-                  tickTimer = setInterval(() => {{
-                    const secs = ((Date.now() - runStartMs) / 1000).toFixed(1);
-                    const sols = (lastProgress && lastProgress.solutions !== undefined) ? Number(lastProgress.solutions||0).toLocaleString() : '0';
-                    const ua = (lastProgress && lastProgress.unassigned !== undefined) ? ', 미배정 ' + Number(lastProgress.unassigned||0).toLocaleString() + '건' : '';
-                    const phase = (lastProgress && lastProgress.stage === 'balance') ? '분반 인원 균형 조정 중' : '계산 중';
-                    statusNote.textContent = `${{phase}} · ${{secs}}s · 솔루션 ${{sols}}${{ua}}`;
-                  }}, 200);
-                }} else if (js.progress) {{
-                  // refresh cached numbers even if timer already running
-                  lastProgress = js.progress;
-                }}
-                // Immediate text update (before next tick)
-                const secsNow = ((runStartMs ? (Date.now() - runStartMs) : 0) / 1000).toFixed(1);
-                const solsNow = (lastProgress && lastProgress.solutions !== undefined) ? Number(lastProgress.solutions||0).toLocaleString() : '0';
-                const uaNow = (lastProgress && lastProgress.unassigned !== undefined) ? ', 미배정 ' + Number(lastProgress.unassigned||0).toLocaleString() + '건' : '';
-                const phaseNow = (lastProgress && lastProgress.stage === 'balance') ? '분반 인원 균형 조정 중' : '계산 중';
-                statusNote.textContent = `${{phaseNow}} · ${{secsNow}}s · 솔루션 ${{solsNow}}${{uaNow}}`;
-              }} else if (js.status === 'DONE') {{
-                setStatus('DONE');
-                if (mascot) mascot.classList.remove('hidden');
-                if (mascotVideo) mascotVideo.classList.add('hidden');
-                if (mascotDone) mascotDone.classList.remove('hidden');
-                if (tickTimer) {{ clearInterval(tickTimer); tickTimer = null; }}
-                runStartMs = null; lastProgress = null;
-                if (js.summary && js.summary.total_unassigned !== undefined) {{
-                  const uaNum = Number(js.summary.total_unassigned||0);
-                  const students = js.summary.students_with_unassigned;
-                  const people = students == null ? '' : `${{Number(students).toLocaleString()}}명 · `;
-                  const lb = js.summary.unassigned_lower_bound;
-                  let proof = '';
-                  if (js.summary.optimal === true) {{
-                    proof = ' 현재 설정에서 더 나은 배정은 없음이 확인되었습니다.';
-                  }} else if (lb !== undefined && lb !== null) {{
-                    proof = (Number(lb) >= uaNum)
-                      ? ' 미배정 건수는 더 줄일 수 없음이 확인되었습니다.'
-                      : ` 제한 시간 안에 찾은 최선의 결과입니다. 현재 조건에서는 최소 ${{Number(lb).toLocaleString()}}건이 미배정됩니다.`;
-                  }}
-                  statusNote.textContent = `편성 완료 · 미배정 ${{people}}${{uaNum.toLocaleString()}}건.${{proof}}`;
-                }} else {{
-                  statusNote.textContent = '완료되었습니다. 아래 파일을 다운로드하세요.';
-                }}
-                clearInterval(pollTimer);
-                downloads.classList.remove('hidden');
-                downloads.innerHTML = `
-                  <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.sections}}\" download data-once>sections_plan.csv</a>
-                  <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.assignments}}\" download data-once>assignments.csv</a>
-                  <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.report}}\" download>report.txt</a>
-                  <a class=\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" href=\"${{js.filled_template}}\" download data-once>원본 양식 결과.xlsx</a>
-                  <button type=\"button\" class=\"export-btn inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\" data-job=\"${{data.job}}\">배정결과.xlsx ⭐</button>
-                  ${{js.constraints ? `<a class=\\\"inline-flex items-center px-3 py-2 rounded-lg bg-sage-600 text-white hover:bg-sage-700\\\" href=\\\"${{js.constraints}}\\\" download>constraints.csv</a>` : ''}}
-                `;
-                latestPivotJobId = data.job;
-                if (js.pivot) {{ renderPivot(js.pivot); }} else {{ renderPivot(null); }}
-                submitBtn.disabled = false;
-               }} else if (js.status === 'ERROR') {{
-                setStatus('ERROR', 'rose');
-                if (mascot) mascot.classList.add('hidden');
-                if (mascotVideo) mascotVideo.classList.add('hidden');
-                if (mascotDone) mascotDone.classList.add('hidden');
-                if (tickTimer) {{ clearInterval(tickTimer); tickTimer = null; }}
-                runStartMs = null; lastProgress = null;
-                statusNote.textContent = '오류가 발생했습니다.';
-                errBox.textContent = js.error || 'Unknown error';
-                errBox.classList.remove('hidden');
-                renderPivot(null);
-                clearInterval(pollTimer);
-                submitBtn.disabled = false;
-               }} else if (js.status === 'PENDING') {{
-                setStatus('PENDING');
-                if (mascot) mascot.classList.add('hidden');
-                if (mascotVideo) mascotVideo.classList.add('hidden');
-                if (mascotDone) mascotDone.classList.add('hidden');
-                if (tickTimer) {{ clearInterval(tickTimer); tickTimer = null; }}
-                runStartMs = null; lastProgress = null;
-                statusNote.textContent = '대기 중...';
-              }}
-              }} catch (err) {{
-                clearInterval(pollTimer);
-                if (tickTimer) {{ clearInterval(tickTimer); tickTimer = null; }}
-                runStartMs = null; lastProgress = null;
-                setStatus('ERROR', 'rose');
-                if (mascot) mascot.classList.add('hidden');
-                statusNote.textContent = '진행 상태를 확인하지 못했습니다.';
-                errBox.textContent = err.message || String(err);
-                errBox.classList.remove('hidden');
-                submitBtn.disabled = false;
-              }}
-            }}, 2000);
-          }} catch (err) {{
-            setStatus('ERROR', 'rose');
-            statusNote.textContent = '요청 중 오류가 발생했습니다.';
-            errBox.textContent = String(err);
-            errBox.classList.remove('hidden');
-            submitBtn.disabled = false;
-          }}
-        }});
-      </script>
-    </body>
-    </html>
-    """
 
 # 아주 간단한 인메모리 상태 저장소 (서버 재시작 시 초기화되는 점만 유의)
-JOBS = {}  # job_id -> {"status": "PENDING|RUNNING|DONE|ERROR", "dir": Path, "error": str|None}
+JOBS = {}  # job_id -> {"status": "PENDING|RUNNING|DONE|ERROR|CANCELLED", "dir": Path, "error": str|None}
 BACKGROUND_TASKS = set()
 
 
@@ -1706,13 +470,36 @@ MAX_UPLOAD_BYTES = int(float(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 102
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "20"))
 JOB_TTL_SECONDS = 3600
 DOWNLOADABLE = {
-    "sections_plan.csv", "assignments.csv", "report.txt",
-    "filled_template.xlsx", "constraints.csv", "fixed_sections.csv",
+    "sections_plan.csv",
+    "assignments.csv",
+    "report.txt",
+    "filled_template.xlsx",
+    "constraints.csv",
+    "fixed_sections.csv",
+    "caps.csv",
+    "slot_rules.csv",
+    "shared_groups.csv",
 }
 
 
 def upload_too_large_message() -> str:
     return f"파일이 너무 큽니다. {MAX_UPLOAD_BYTES // (1024 * 1024)}MB 이하의 엑셀 파일을 올려 주세요."
+
+
+async def read_upload_limited(upload: UploadFile | FormUploadFile, max_bytes: int) -> bytes:
+    """Read uploaded bytes in chunks so chunked requests without Content-Length cannot OOM RAM."""
+    chunks = []
+    total = 0
+    chunk_size = 65536
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise UploadTooLargeError(upload_too_large_message())
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def summarize_solver_error(stderr_text: str) -> str:
@@ -1760,6 +547,7 @@ def delete_file_safe(file_path: Path):
     except Exception as e:
         print(f"[DELETE] Error removing file {file_path}: {e}")
 
+
 def delete_job_directory(job_dir: Path):
     """작업 디렉토리 전체 삭제 (개인정보 보호)"""
     try:
@@ -1768,6 +556,7 @@ def delete_job_directory(job_dir: Path):
             print(f"[DELETE] Removed job directory: {job_dir}")
     except Exception as e:
         print(f"[DELETE] Error removing directory {job_dir}: {e}")
+
 
 async def cleanup_job_folder(job_id: str, delay_seconds: int = 3600):
     """일정 시간 후 작업 폴더 자동 삭제"""
@@ -1785,20 +574,47 @@ async def cleanup_job_folder(job_id: str, delay_seconds: int = 3600):
         # Student names and choices are also cached in memory.
         JOBS.pop(job_id, None)
 
+
 async def run_optimizer(job_id: str, *args, **kwargs):
     """동시 실행을 MAX_CONCURRENT_JOBS로 제한. 대기 중인 작업은 PENDING 상태로 남는다."""
+    cancelled_cleanup = False
     try:
+        if JOBS.get(job_id, {}).get("cancelled"):
+            JOBS[job_id].update(status="CANCELLED", error="사용자가 작업을 중단했습니다.")
+            cancelled_cleanup = True
+            return
         async with RUN_SEM:
+            if JOBS.get(job_id, {}).get("cancelled"):
+                JOBS[job_id].update(status="CANCELLED", error="사용자가 작업을 중단했습니다.")
+                cancelled_cleanup = True
+                return
             await _run_optimizer_impl(job_id, *args, **kwargs)
     except asyncio.CancelledError:
-        JOBS[job_id].update(status="ERROR", error="작업이 취소되었습니다.")
+        if job_id in JOBS:
+            if JOBS[job_id].get("cancelled"):
+                JOBS[job_id].update(status="CANCELLED", error="사용자가 작업을 중단했습니다.")
+                cancelled_cleanup = True
+                return
+            JOBS[job_id].update(status="ERROR", error="작업이 취소되었습니다.")
         raise
     except Exception as exc:
-        JOBS[job_id].update(status="ERROR", error=f"최적화 실행 실패: {exc}")
+        if job_id in JOBS:
+            if JOBS[job_id].get("cancelled"):
+                JOBS[job_id].update(status="CANCELLED", error="사용자가 작업을 중단했습니다.")
+                cancelled_cleanup = True
+            else:
+                JOBS[job_id].update(status="ERROR", error=f"최적화 실행 실패: {exc}")
     finally:
-        # Clean up failed jobs too, independently of report archival success.
-        JOBS[job_id].pop("_stderr", None)
-        start_background_task(cleanup_job_folder(job_id))
+        if job_id in JOBS:
+            JOBS[job_id].pop("_stderr", None)
+            JOBS[job_id].pop("_proc", None)
+            JOBS[job_id].pop("_task", None)
+            if cancelled_cleanup or JOBS[job_id].get("status") == "CANCELLED":
+                # Delete student files right away; keep status entry briefly so UI poll receives CANCELLED.
+                delete_job_directory(JOBS[job_id]["dir"])
+                start_background_task(cleanup_job_folder(job_id, delay_seconds=60))
+            else:
+                start_background_task(cleanup_job_folder(job_id))
 
 
 def _solver_command() -> list[str]:
@@ -1808,11 +624,29 @@ def _solver_command() -> list[str]:
     return [sys.executable, str(RESOURCE_DIR / "optimize_student_sections.py")]
 
 
-async def _run_optimizer_impl(job_id: str, xlsx_path: Path, out_dir: Path,
-                        slots: int, rooms: int, extra: int, cap: int, maxcap: int, group: str | None = None,
-                        extra_total: int | None = None, constraints_csv_path: Path | None = None,
-                        fixed_sections_csv_path: Path | None = None):
+async def _run_optimizer_impl(
+    job_id: str,
+    xlsx_path: Path,
+    out_dir: Path,
+    slots: int,
+    rooms: int,
+    extra: int,
+    cap: int,
+    maxcap: int,
+    group: str | list[str] | None = None,
+    extra_total: int | None = None,
+    constraints_csv_path: Path | None = None,
+    fixed_sections_csv_path: Path | None = None,
+    caps_csv_path: Path | None = None,
+    slot_rules_csv_path: Path | None = None,
+    shared_groups_csv_path: Path | None = None,
+    time_limit: float | None = None,
+    balance_time: float | None = None,
+    fair_unassigned: bool = False,
+):
     JOBS[job_id]["status"] = "RUNNING"
+    effective_time_limit = SOLVER_TIME_LIMIT if time_limit is None else time_limit
+    effective_balance_time = SOLVER_BALANCE_TIME if balance_time is None else balance_time
     cmd = _solver_command() + [
         "--input", str(xlsx_path),
         "--output-dir", str(out_dir),
@@ -1821,33 +655,42 @@ async def _run_optimizer_impl(job_id: str, xlsx_path: Path, out_dir: Path,
         "--extra-rooms-per-slot", str(extra),
         "--cap", str(cap),
         "--maxcap", str(maxcap),
-        "--time-limit", str(SOLVER_TIME_LIMIT),
-        "--balance-time", str(SOLVER_BALANCE_TIME),
+        "--time-limit", str(effective_time_limit),
+        "--balance-time", str(effective_balance_time),
         "--workers", str(SOLVER_WORKERS),
     ]
     if group:
-        cmd += ["--group", str(group)]
+        groups = [group] if isinstance(group, str) else group
+        cmd.extend(f"--group={name}" for name in groups)
     if extra_total is not None:
         cmd += ["--extra-total", str(extra_total)]
     if constraints_csv_path and constraints_csv_path.exists():
         cmd += ["--constraints-csv", str(constraints_csv_path)]
     if fixed_sections_csv_path and fixed_sections_csv_path.exists():
         cmd += ["--fixed-sections-csv", str(fixed_sections_csv_path)]
-    # Debug: show launch command and whether constraints CSV attached
+    if caps_csv_path and caps_csv_path.exists():
+        cmd += ["--caps-csv", str(caps_csv_path)]
+    if slot_rules_csv_path and slot_rules_csv_path.exists():
+        cmd += ["--slot-rules-csv", str(slot_rules_csv_path)]
+    if shared_groups_csv_path and shared_groups_csv_path.exists():
+        cmd += ["--shared-groups-csv", str(shared_groups_csv_path)]
+    if fair_unassigned:
+        cmd.append("--fair-unassigned")
+
     try:
         print("[DEBUG] Launching optimizer:", " ".join(cmd))
-        if constraints_csv_path:
-            print(f"[DEBUG] constraints_csv_path: {constraints_csv_path} exists={constraints_csv_path.exists()}")
-        if fixed_sections_csv_path:
-            print(f"[DEBUG] fixed_sections_csv_path: {fixed_sections_csv_path} exists={fixed_sections_csv_path.exists()}")
     except Exception:
         pass
+
     # 비동기 실행 (PYTHONUTF8: Windows cp949 환경에서 한글 출력 깨짐 방지)
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
         env={**os.environ, "PYTHONUTF8": "1"},
     )
-    # Stream stdout to capture progress
+    JOBS[job_id]["_proc"] = proc
+
     async def read_stdout():
         try:
             while True:
@@ -1885,31 +728,50 @@ async def _run_optimizer_impl(job_id: str, xlsx_path: Path, out_dir: Path,
             except ProcessLookupError:
                 pass
             await proc.wait()
+        # 개인정보 노출 시간 최소화: 솔버 실행이 끝나면 원본 업로드 파일(input.xlsx)은 즉시 삭제한다.
+        delete_file_safe(xlsx_path)
+
+    if JOBS.get(job_id, {}).get("cancelled"):
+        JOBS[job_id]["status"] = "CANCELLED"
+        JOBS[job_id]["error"] = "사용자가 작업을 중단했습니다."
+        return
+
     if proc.returncode == 0:
         JOBS[job_id]["status"] = "DONE"
-        # Build pivot for quick UI preview
         assignments_csv = out_dir / "assignments.csv"
-        JOBS[job_id]["pivot"] = build_pivot(assignments_csv)
-        # Compute simple summary metrics
+        solver_summary = JOBS[job_id].pop("solver_summary", None)
+        subject_caps = solver_summary.get("subject_caps") if isinstance(solver_summary, dict) else None
+        JOBS[job_id]["pivot"] = build_pivot(assignments_csv, subject_caps=subject_caps)
         try:
             if assignments_csv.exists():
                 df_asg = read_assignments_csv(assignments_csv)
                 total_unassigned = int((df_asg.get("status") == "unassigned").sum())
                 students_with_unassigned = int(df_asg[df_asg.get("status") == "unassigned"]["student_id"].nunique())
                 total_assigned = int((df_asg.get("status") == "assigned").sum())
-                JOBS[job_id]["summary"] = {
+                summary = {
                     "total_unassigned": total_unassigned,
                     "students_with_unassigned": students_with_unassigned,
                     "total_assigned": total_assigned,
                 }
-                solver_summary = JOBS[job_id].pop("solver_summary", None)
                 if isinstance(solver_summary, dict):
-                    JOBS[job_id]["summary"]["optimal"] = solver_summary.get("status") == "OPTIMAL"
-                    JOBS[job_id]["summary"]["unassigned_lower_bound"] = solver_summary.get("unassigned_lower_bound")
+                    summary["optimal"] = solver_summary.get("status") == "OPTIMAL"
+                    summary["unassigned_lower_bound"] = solver_summary.get("unassigned_lower_bound")
+                    for key in (
+                        "class_size_spread",
+                        "total_sections_opened",
+                        "total_overflow",
+                        "total_extra_rooms",
+                        "profile_count",
+                        "room_bound_unassigned",
+                        "lower_bound_reason",
+                        "slot_usage",
+                    ):
+                        if key in solver_summary:
+                            summary[key] = solver_summary[key]
+                JOBS[job_id]["summary"] = summary
                 # assignments.csv는 내려받는 즉시 삭제되므로, 그 뒤에도 '배정결과.xlsx' 내보내기가
                 # 되도록 내용을 메모리에 둔다 (작업 만료 시 JOBS와 함께 삭제됨).
                 JOBS[job_id]["assignments"] = df_asg
-                # Cache unassigned student list by subject for quick UI lookup (even after file deletion)
                 try:
                     ua_map = build_unassigned_lookup(df_asg)
                     if ua_map:
@@ -1935,6 +797,7 @@ async def _run_optimizer_impl(job_id: str, xlsx_path: Path, out_dir: Path,
         if err.strip():
             print(f"[SOLVER-STDERR] job={job_id}\n{err[-4000:]}")
         JOBS[job_id]["error"] = summarize_solver_error(err)
+
 
 def parse_subject_settings(raw, label, *, fixed=False):
     """Reject invalid settings before creating files or queuing an optimizer."""
@@ -1965,6 +828,133 @@ def parse_subject_settings(raw, label, *, fixed=False):
     return result
 
 
+def parse_caps_settings(raw, default_cap: int, default_maxcap: int):
+    """Validate optional per-subject cap/maxcap overrides from JSON."""
+    if raw is None or raw == "":
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        raise ValueError("과목별 정원: 올바른 JSON 형식이 아닙니다.") from None
+    if not isinstance(data, dict):
+        raise ValueError("과목별 정원: 과목별 객체 형식이어야 합니다.")
+    result = {}
+    for subject, value in data.items():
+        if not str(subject).strip():
+            raise ValueError("과목별 정원: 과목명이 비어 있습니다.")
+        if not isinstance(value, dict):
+            raise ValueError(f"{subject}: 과목별 정원은 객체 형식이어야 합니다.")
+        if set(value) - {"cap", "maxcap"}:
+            raise ValueError(f"{subject}: 알 수 없는 정원 설정 항목입니다.")
+        raw_cap = value.get("cap")
+        raw_maxcap = value.get("maxcap")
+        has_cap = raw_cap is not None and str(raw_cap).strip() != ""
+        has_maxcap = raw_maxcap is not None and str(raw_maxcap).strip() != ""
+        if not has_cap and not has_maxcap:
+            continue
+        cap_val = integer_setting(raw_cap, f"{subject} 정원", 1) if has_cap else default_cap
+        maxcap_val = (
+            integer_setting(raw_maxcap, f"{subject} 최대 정원", 1)
+            if has_maxcap
+            else max(default_maxcap, cap_val)
+        )
+        if maxcap_val < cap_val:
+            raise ValueError(f"{subject}: 최대 정원은 정원 이상이어야 합니다.")
+        result[subject] = {"cap": cap_val, "maxcap": maxcap_val}
+    return result
+
+
+def parse_slot_rules_settings(raw, slots: int):
+    """Validate optional per-subject allowed/forbidden slot lists from JSON."""
+    if raw is None or raw == "":
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        raise ValueError("과목별 시간대 제한: 올바른 JSON 형식이 아닙니다.") from None
+    if not isinstance(data, dict):
+        raise ValueError("과목별 시간대 제한: 과목별 객체 형식이어야 합니다.")
+    result = {}
+    for subject, value in data.items():
+        if not str(subject).strip():
+            raise ValueError("과목별 시간대 제한: 과목명이 비어 있습니다.")
+        if not isinstance(value, dict):
+            raise ValueError(f"{subject}: 시간대 제한은 객체 형식이어야 합니다.")
+        if set(value) - {"allowedSlots", "forbiddenSlots"}:
+            raise ValueError(f"{subject}: 알 수 없는 시간대 제한 항목입니다.")
+        allowed_raw = value.get("allowedSlots")
+        forbidden_raw = value.get("forbiddenSlots")
+        allowed_idx = parse_slot_indices(allowed_raw, slots, f"{subject} 허용 시간대") if allowed_raw else []
+        forbidden_idx = parse_slot_indices(forbidden_raw, slots, f"{subject} 금지 시간대") if forbidden_raw else []
+        if not allowed_idx and not forbidden_idx:
+            continue
+        result[subject] = {
+            "allowedSlots": [SLOT_LABELS[i] for i in allowed_idx],
+            "forbiddenSlots": [SLOT_LABELS[i] for i in forbidden_idx],
+        }
+    return result
+
+
+def parse_shared_groups_settings(raw):
+    """Validate optional shared teacher/special-room group caps from JSON."""
+    if raw is None or raw == "":
+        return []
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        raise ValueError("공유 제약 그룹: 올바른 JSON 형식이 아닙니다.") from None
+    if not isinstance(data, list):
+        raise ValueError("공유 제약 그룹: 목록 형식이어야 합니다.")
+    result = []
+    for idx, item in enumerate(data):
+        if not isinstance(item, dict):
+            raise ValueError(f"공유 제약 그룹 #{idx + 1}: 객체 형식이어야 합니다.")
+        if set(item) - {"name", "subjects", "maxPerSlot", "maxTotal"}:
+            raise ValueError(f"공유 제약 그룹 #{idx + 1}: 알 수 없는 항목이 포함되어 있습니다.")
+        name = str(item.get("name") or f"공유그룹 {idx + 1}").strip()
+        raw_subjects = item.get("subjects")
+        if not isinstance(raw_subjects, list):
+            raise ValueError(f"{name}: 과목 목록이 필요합니다.")
+        subjects = [str(s).strip() for s in raw_subjects if str(s).strip()]
+        if not subjects:
+            raise ValueError(f"{name}: 과목을 1개 이상 선택하세요.")
+        raw_per_slot = item.get("maxPerSlot")
+        raw_total = item.get("maxTotal")
+        max_per_slot = (
+            None
+            if raw_per_slot is None or str(raw_per_slot).strip() == ""
+            else integer_setting(raw_per_slot, f"{name} 시간대별 최대 반 수")
+        )
+        max_total = (
+            None
+            if raw_total is None or str(raw_total).strip() == ""
+            else integer_setting(raw_total, f"{name} 최대 반 수")
+        )
+        if max_per_slot is None and max_total is None:
+            raise ValueError(f"{name}: 시간대별 최대 반 수 또는 전체 최대 반 수를 입력하세요.")
+        result.append({
+            "name": name,
+            "subjects": subjects,
+            "maxPerSlot": max_per_slot,
+            "maxTotal": max_total,
+        })
+    return result
+
+
+def parse_optional_float_setting(raw, label: str, *, minimum: float, maximum: float | None):
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        raise ValueError(f"{label}: 숫자를 입력하세요.") from None
+    if val < minimum:
+        raise ValueError(f"{label}: {minimum:g} 이상의 숫자를 입력하세요.")
+    if maximum is not None and maximum > 0 and val > maximum:
+        raise ValueError(f"{label}: 서버 허용 상한({maximum:g}초) 이하로 입력하세요.")
+    return val
+
+
 @app.post("/run")
 async def run(request: Request):
     async with request.form() as form_data:
@@ -1977,19 +967,45 @@ async def run(request: Request):
             extra_total_raw = form_data.get("extra_total")
             extra_total_raw = None if extra_total_raw is None or not str(extra_total_raw).strip() else extra_total_raw
             slots, rooms, extra, cap, maxcap, extra_total = validate_solver_settings(
-                form_data.get("slots", 4), form_data.get("rooms", 7),
-                form_data.get("extra", 1), form_data.get("cap", 28),
-                form_data.get("maxcap", 30), extra_total_raw,
+                form_data.get("slots", 4),
+                form_data.get("rooms", 7),
+                form_data.get("extra", 1),
+                form_data.get("cap", 28),
+                form_data.get("maxcap", 30),
+                extra_total_raw,
             )
             constraints_data = parse_subject_settings(form_data.get("constraints_json"), "과목별 제한")
             section_data = parse_subject_settings(form_data.get("section_totals_json"), "지정 반 수", fixed=True)
-            content = await xlsx.read()
+            caps_data = parse_caps_settings(form_data.get("caps_json"), cap, maxcap)
+            slot_rules_data = parse_slot_rules_settings(form_data.get("slot_rules_json"), slots)
+            shared_groups_data = parse_shared_groups_settings(form_data.get("shared_groups_json"))
+
+            req_time_limit = parse_optional_float_setting(
+                form_data.get("time_limit"),
+                "시간 제한",
+                minimum=1.0,
+                maximum=float(SOLVER_TIME_LIMIT) if SOLVER_TIME_LIMIT > 0 else None,
+            )
+            if req_time_limit is not None:
+                validate_time_limit(req_time_limit)
+            max_bal = max(SOLVER_BALANCE_TIME, 60.0) if SOLVER_BALANCE_TIME > 0 else 0.0
+            req_balance_time = parse_optional_float_setting(
+                form_data.get("balance_time"),
+                "분반 균형 조정 시간",
+                minimum=0.0,
+                maximum=max_bal if max_bal > 0 else 0.0,
+            )
+            if req_balance_time is not None:
+                validate_balance_time(req_balance_time)
+            fair_raw = str(form_data.get("fair_unassigned") or "").strip().lower()
+            fair_unassigned = fair_raw in {"1", "true", "on", "yes"}
+
+            content = await read_upload_limited(xlsx, MAX_UPLOAD_BYTES)
             if not content:
                 raise ValueError("업로드한 엑셀 파일이 비어 있습니다.")
-            if len(content) > MAX_UPLOAD_BYTES:
-                raise ValueError(upload_too_large_message())
+
             group_values = [str(g).strip() for g in form_data.getlist("group") if str(g).strip()]
-            group = ",".join(group_values) if group_values else None
+            group = group_values[0] if len(group_values) == 1 else (group_values or None)
             # Validate the same workbook the child solver will read before queuing.
             workbook = await asyncio.to_thread(read_student_workbook, io.BytesIO(content), target_group=group)
             if group and any(column.group for column in workbook.columns):
@@ -1997,18 +1013,41 @@ async def run(request: Request):
                 selected = set(workbook.subjects)
                 constraints_data = {s: limits for s, limits in constraints_data.items() if s in selected}
                 section_data = {s: total for s, total in section_data.items() if s in selected}
+                caps_data = {s: c for s, c in caps_data.items() if s in selected}
+                slot_rules_data = {s: r for s, r in slot_rules_data.items() if s in selected}
+                filtered_groups = []
+                for grp in shared_groups_data:
+                    active_subjs = [s for s in grp["subjects"] if s in selected]
+                    if active_subjs:
+                        filtered_groups.append({**grp, "subjects": active_subjs})
+                shared_groups_data = filtered_groups
+
             for subject, total in section_data.items():
                 limits = constraints_data.get(subject, {})
                 if limits.get("maxTotal") is not None and total > limits["maxTotal"]:
                     raise ValueError(f"{subject}: 지정 반 수가 최대 반 수를 초과합니다.")
-                if limits.get("maxPerSlot") is not None and total > limits["maxPerSlot"] * slots:
+                rule = slot_rules_data.get(subject, {})
+                allowed_cnt = len(rule["allowedSlots"]) if rule.get("allowedSlots") else slots
+                if rule.get("forbiddenSlots"):
+                    if rule.get("allowedSlots"):
+                        allowed_cnt = len(set(rule["allowedSlots"]) - set(rule["forbiddenSlots"]))
+                    else:
+                        allowed_cnt = max(0, slots - len(rule["forbiddenSlots"]))
+                if limits.get("maxPerSlot") is not None and total > limits["maxPerSlot"] * allowed_cnt:
                     raise ValueError(f"{subject}: 지정 반 수가 시간대별 최대 반 수와 충돌합니다.")
+                if total > 0 and allowed_cnt == 0:
+                    raise ValueError(f"{subject}: 허용된 시간대가 없어 지정 반 수를 개설할 수 없습니다.")
+        except UploadTooLargeError as exc:
+            return JSONResponse(status_code=413, content={"error": str(exc)})
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
 
     waiting = sum(1 for job in JOBS.values() if job.get("status") in ("PENDING", "RUNNING"))
     if waiting >= MAX_QUEUED_JOBS:
-        return JSONResponse(status_code=503, content={"error": "지금은 대기 중인 작업이 많습니다. 잠시 후 다시 실행해 주세요."})
+        return JSONResponse(
+            status_code=503,
+            content={"error": "지금은 대기 중인 작업이 많습니다. 잠시 후 다시 실행해 주세요."},
+        )
 
     job_id = str(uuid.uuid4())
     job_dir = BASE / job_id
@@ -2016,6 +1055,9 @@ async def run(request: Request):
     xlsx_path = job_dir / "input.xlsx"
     constraints_csv_path = None
     fixed_sections_csv_path = None
+    caps_csv_path = None
+    slot_rules_csv_path = None
+    shared_groups_csv_path = None
     try:
         out_dir.mkdir(parents=True)
         xlsx_path.write_bytes(content)
@@ -2032,16 +1074,98 @@ async def run(request: Request):
                 writer = csv.writer(f)
                 writer.writerow(["subject", "total_sections"])
                 writer.writerows(section_data.items())
+        if caps_data:
+            caps_csv_path = out_dir / "caps.csv"
+            with caps_csv_path.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["subject", "cap", "maxcap"])
+                for subject, c in caps_data.items():
+                    writer.writerow([subject, c["cap"], c["maxcap"]])
+        if slot_rules_data:
+            slot_rules_csv_path = out_dir / "slot_rules.csv"
+            with slot_rules_csv_path.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["subject", "allowed_slots", "forbidden_slots"])
+                for subject, r in slot_rules_data.items():
+                    writer.writerow([
+                        subject,
+                        ",".join(r.get("allowedSlots") or []),
+                        ",".join(r.get("forbiddenSlots") or []),
+                    ])
+        if shared_groups_data:
+            shared_groups_csv_path = out_dir / "shared_groups.csv"
+            with shared_groups_csv_path.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["group_name", "subjects", "max_sections_per_slot", "max_total_sections"])
+                for grp in shared_groups_data:
+                    writer.writerow([
+                        grp["name"],
+                        json.dumps(grp["subjects"], ensure_ascii=False),
+                        "" if grp["maxPerSlot"] is None else grp["maxPerSlot"],
+                        "" if grp["maxTotal"] is None else grp["maxTotal"],
+                    ])
     except Exception:
         delete_job_directory(job_dir)
-        return JSONResponse(status_code=500, content={"error": "작업 파일을 저장하지 못했습니다. 저장 공간과 폴더 권한을 확인하세요."})
+        return JSONResponse(
+            status_code=500,
+            content={"error": "작업 파일을 저장하지 못했습니다. 저장 공간과 폴더 권한을 확인하세요."},
+        )
 
-    JOBS[job_id] = {"status": "PENDING", "dir": job_dir, "error": None}
-    start_background_task(run_optimizer(
-        job_id, xlsx_path, out_dir, slots, rooms, extra, cap, maxcap,
-        group, extra_total, constraints_csv_path, fixed_sections_csv_path,
-    ))
-    return {"job": job_id, "status_url": f"/jobs/{job_id}"}
+    effective_tl = SOLVER_TIME_LIMIT if req_time_limit is None else req_time_limit
+    JOBS[job_id] = {
+        "status": "PENDING",
+        "dir": job_dir,
+        "error": None,
+        "time_limit": effective_tl,
+    }
+    task = start_background_task(
+        run_optimizer(
+            job_id,
+            xlsx_path,
+            out_dir,
+            slots,
+            rooms,
+            extra,
+            cap,
+            maxcap,
+            group,
+            extra_total,
+            constraints_csv_path,
+            fixed_sections_csv_path,
+            caps_csv_path,
+            slot_rules_csv_path,
+            shared_groups_csv_path,
+            req_time_limit,
+            req_balance_time,
+            fair_unassigned,
+        )
+    )
+    JOBS[job_id]["_task"] = task
+    return {"job": job_id, "status_url": f"/jobs/{job_id}", "time_limit": effective_tl}
+
+
+@app.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str):
+    """Cancel a PENDING or RUNNING optimization job immediately."""
+    info = JOBS.get(job_id)
+    if not info:
+        return JSONResponse(status_code=404, content={"error": "job not found"})
+    if info["status"] in ("DONE", "ERROR", "CANCELLED"):
+        return {"job": job_id, "status": info["status"]}
+    info["cancelled"] = True
+    info["status"] = "CANCELLED"
+    info["error"] = "사용자가 작업을 중단했습니다."
+    proc = info.get("_proc")
+    if proc is not None and proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    task = info.get("_task")
+    if task is not None and not task.done():
+        task.cancel()
+    return {"job": job_id, "status": "CANCELLED"}
+
 
 @app.get("/jobs/{job_id}")
 def job_status(job_id: str):
@@ -2049,34 +1173,42 @@ def job_status(job_id: str):
     if not info:
         return JSONResponse(status_code=404, content={"error": "job not found"})
     resp = {"job": job_id, "status": info["status"]}
+    if info.get("time_limit") is not None:
+        resp["time_limit"] = info["time_limit"]
     if info.get("progress"):
         resp["progress"] = info["progress"]
     if info.get("summary"):
         resp["summary"] = info["summary"]
-        if info["status"] == "DONE":
-            resp.update({
-                "sections": f"/download/{job_id}/sections_plan.csv",
-                "assignments": f"/download/{job_id}/assignments.csv",
-                "report": f"/download/{job_id}/report.txt",
-                "filled_template": f"/download/{job_id}/filled_template.xlsx",
-            })
-            # Expose constraints CSV if present (saved under out/)
-            try:
-                cspath = info["dir"] / "out" / "constraints.csv"
-                if cspath.exists():
-                    resp["constraints"] = f"/download/{job_id}/constraints.csv"
-                fspath = info["dir"] / "out" / "fixed_sections.csv"
-                if fspath.exists():
-                    resp["section_totals"] = f"/download/{job_id}/fixed_sections.csv"
-            except Exception:
-                pass
-            if info.get("pivot"):
-                resp["pivot"] = info["pivot"]
-    if info["status"] == "ERROR":
-        resp["error"] = info["error"]
+    if info["status"] == "DONE":
+        resp.update({
+            "sections": f"/download/{job_id}/sections_plan.csv",
+            "assignments": f"/download/{job_id}/assignments.csv",
+            "report": f"/download/{job_id}/report.txt",
+            "filled_template": f"/download/{job_id}/filled_template.xlsx",
+        })
+        try:
+            out_dir = info["dir"] / "out"
+            optional_links = (
+                ("constraints", "constraints.csv"),
+                ("section_totals", "fixed_sections.csv"),
+                ("caps", "caps.csv"),
+                ("slot_rules", "slot_rules.csv"),
+                ("shared_groups", "shared_groups.csv"),
+            )
+            for key, filename in optional_links:
+                if (out_dir / filename).exists():
+                    resp[key] = f"/download/{job_id}/{filename}"
+        except Exception:
+            pass
+        if info.get("pivot"):
+            resp["pivot"] = info["pivot"]
+    if info["status"] in ("ERROR", "CANCELLED"):
+        resp["error"] = info.get("error")
     return resp
 
-@app.get("/jobs/{job_id}/unassigned/{subject}")
+
+@app.get("/jobs/{job_id}/unassigned")
+@app.get("/jobs/{job_id}/unassigned/{subject:path}")
 def job_unassigned(job_id: str, subject: str):
     """Return unassigned students (id + optional name) for a given subject in a finished job."""
     info = JOBS.get(job_id)
@@ -2090,7 +1222,6 @@ def job_unassigned(job_id: str, subject: str):
         students = ua_map.get(subject, [])
         return {"subject": subject, "count": len(students), "students": students}
 
-    # Fallback: if the file still exists, compute on demand
     try:
         job_dir = info.get("dir")
         if job_dir:
@@ -2124,7 +1255,6 @@ def job_export(job_id: str, background_tasks: BackgroundTasks, payload: dict = B
         subject_order = None
 
     out_dir = info["dir"] / "out"
-    # assignments.csv를 이미 내려받아 파일이 삭제됐어도 메모리에 둔 내용으로 만든다.
     source = info.get("assignments")
     if source is None:
         source = out_dir / "assignments.csv"
@@ -2146,6 +1276,7 @@ def job_export(job_id: str, background_tasks: BackgroundTasks, payload: dict = B
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
+
 @app.get("/download/{job_id}/{name}")
 def download(job_id: str, name: str, background_tasks: BackgroundTasks):
     if name not in DOWNLOADABLE:
@@ -2161,12 +1292,10 @@ def download(job_id: str, name: str, background_tasks: BackgroundTasks):
                     return FileResponse(report, filename="report.txt")
             except ValueError:
                 pass
-        return JSONResponse(status_code=404, content={"error":"job not found"})
+        return JSONResponse(status_code=404, content={"error": "job not found"})
     path = info["dir"] / "out" / name
 
-    # report.txt는 백업에서도 제공 가능
     if name == "report.txt" and not path.exists():
-        # 작업 폴더가 삭제된 경우 백업된 report 찾기
         import glob
         pattern = str(REPORTS_DIR / f"*_{job_id}.txt")
         backup_files = glob.glob(pattern)
@@ -2174,38 +1303,32 @@ def download(job_id: str, name: str, background_tasks: BackgroundTasks):
             path = Path(backup_files[0])
             print(f"[INFO] Serving report from backup: {path}")
         else:
-            return JSONResponse(status_code=404, content={"error":"report file not found"})
+            return JSONResponse(status_code=404, content={"error": "report file not found"})
     elif not path.exists():
-        return JSONResponse(status_code=404, content={"error":"file not found"})
+        return JSONResponse(status_code=404, content={"error": "file not found"})
 
-    # 개인정보 보호: 다운로드 후 해당 파일만 즉시 삭제
-    # 전체 폴더는 1시간 후 자동 삭제됨
+    # 개인정보 보호: 다운로드 후 해당 파일만 즉시 삭제 (전체 폴더는 1시간 후 자동 삭제)
     if name == "assignments.csv":
-        # 학생 개인정보 포함 파일 - 다운로드 후 즉시 삭제
         background_tasks.add_task(delete_file_safe, path)
         background_tasks.add_task(delete_file_safe, info["dir"] / "input.xlsx")
-    elif name == "sections_plan.csv":
-        # 과목별 통계 파일 - 다운로드 후 삭제
-        background_tasks.add_task(delete_file_safe, path)
-    elif name == "filled_template.xlsx":
-        # 배정결과 파일 - 다운로드 후 삭제
+    elif name in ("sections_plan.csv", "filled_template.xlsx"):
         background_tasks.add_task(delete_file_safe, path)
     elif name == "report.txt":
-        # report는 이미 백업됨 - 파일만 삭제 (백업된 파일은 유지)
-        if path.parent.name == "out":  # 작업 폴더의 report만 삭제
+        if path.parent.name == "out":
             background_tasks.add_task(delete_file_safe, path)
 
     return FileResponse(path)
+
 
 @app.post("/inspect")
 async def inspect(xlsx: UploadFile):
     """Return the exact subject keys and counts that the optimizer will use."""
     try:
-        content = await xlsx.read()
-        if len(content) > MAX_UPLOAD_BYTES:
-            raise ValueError(upload_too_large_message())
+        content = await read_upload_limited(xlsx, MAX_UPLOAD_BYTES)
         parsed = await asyncio.to_thread(read_student_workbook, io.BytesIO(content))
         return parsed.preview()
+    except UploadTooLargeError as exc:
+        return JSONResponse(status_code=413, content={"error": str(exc)})
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     finally:

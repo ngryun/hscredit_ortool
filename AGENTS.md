@@ -82,12 +82,15 @@ pytest -v tests/
 
 ### Core Optimization Model (`optimize_student_sections.py`)
 
-**Decision Variables**:
+**Decision Variables** (aggregated by unique student choice profile `p` of count `c_p`):
 - `n[t,s]` (integer): Number of sections for subject `t` in slot `s`
-- `a[u,t,s]` (0/1): Whether student `u` takes subject `t` in slot `s`
-- `uMiss[u,t]` (0/1): Whether student `u` is unassigned for chosen subject `t`
+- `x[p,t,s]` (integer): Number of students in profile `p` assigned to subject `t` in slot `s`
+- `pMiss[p,t]` (integer): Number of students in profile `p` unassigned for chosen subject `t`
 - `over[t,s]` (integer): Excess enrollment beyond capacity for section (t,s), bounded by `(maxcap - cap) * n[t,s]`
 - `extra[s]` (integer): Extra sections beyond `rooms_per_slot`, bounded by `extra_rooms_per_slot`
+- Optional `excess_miss[p]` when `--fair-unassigned` is enabled
+
+Individual student assignments are reconstructed via König bipartite edge-coloring + de Werra equitization (`decompose_profile_assignments()`). Also supports `--caps-csv`, `--constraints-csv`, `--fixed-sections-csv`, `--slot-rules-csv`, `--shared-groups-csv`, and `--balance-time`.
 
 **Objective Function**:
 ```
@@ -109,20 +112,18 @@ Where W1 >> W2 >= W3 to prioritize minimizing unassigned students, then overflow
 - `load_caps_override()`: Loads per-subject capacity overrides from CSV
 - `load_subject_constraints_override()`: Loads per-subject constraints (max sections per slot, max total sections)
 
-### Web Application (`app.py`)
+### Web Application (`app.py` + `static/`)
 
-**Architecture Pattern**: FastAPI async web server with background task processing and automatic file cleanup.
-
-**Key Features**:
-- Concurrent execution limiting via `asyncio.Semaphore` (default: 2 concurrent optimizations)
-- UUID-based work directories for isolation (`data/{uuid}/`)
-- Automatic file cleanup: downloaded files deleted immediately, work directories deleted after 1 hour
-- Report archival: anonymized reports saved to `data/reports/` permanently
+**Architecture Pattern**: FastAPI async web server serving offline-ready static files (`static/index.html`, `static/app.css`, `static/app.js`), with background subprocess execution, cancellation, and automatic file cleanup.
 
 **Important Routes**:
-- `POST /upload`: Upload Excel file and get preview of subjects/enrollments
-- `POST /optimize`: Run optimization with provided configuration (slots, rooms, constraints)
-- `GET /status/{job_id}`: Poll optimization progress and retrieve results
+- `GET /config`: Runtime solver defaults and limits
+- `POST /inspect`: Upload Excel file and get preview of subjects/enrollments
+- `POST /run`: Run optimization with provided configuration (slots, rooms, caps, slot rules, shared groups, constraints)
+- `GET /jobs/{job_id}`: Poll optimization progress and retrieve results
+- `POST /jobs/{job_id}/cancel`: Cancel a pending or running optimization job
+- `GET /jobs/{job_id}/unassigned/{subject}`: Unassigned student details per subject
+- `POST /jobs/{job_id}/export`: Build `배정결과.xlsx` in current pivot row order
 - `GET /download/{job_id}/{filename}`: Download result files (triggers immediate deletion)
 
 **Progress Updates**: Optimization progress is tracked by polling subprocess output and parsing status JSON from the solver.
